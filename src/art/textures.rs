@@ -295,7 +295,7 @@ pub fn headlight_cone(length: usize, spread: f32) -> Canvas {
                 continue;
             }
             let v = (1.0 - t).powf(1.4) * (1.0 - off / half).powf(0.6);
-            let a = dither(v, x, y, 4.0) * 0.32;
+            let a = dither(v, x, y, 4.0) * 0.24;
             if a > 0.0 {
                 canvas.set(x, y, [255, 236, 190, (a * 255.0) as u8]);
             }

@@ -72,11 +72,25 @@ pub struct TrafficDriver {
 #[derive(Component)]
 pub struct PoliceDriver;
 
-/// Headlight beam entities of a car (children of the car).
+/// Headlight beam entities of a car (children of the car): one per lamp.
 #[derive(Component)]
 pub struct Headlights {
     pivot: Entity,
-    beam: Entity,
+    beams: [Entity; 2],
+}
+
+/// World units from the car's center line to each headlight (the lamps sit
+/// 7.5 voxels off center in the car model).
+const HEADLIGHT_SIDE: f32 = 3.75;
+/// World units from the car's center to its lamps.
+const HEADLIGHT_AHEAD: f32 = 10.0;
+
+/// Where the two beams start, in the beam pivot's frame (camera frame in
+/// screen pixels, before the squash), for a car pointing along `angle`.
+fn beam_offsets(angle: f32) -> [Vec2; 2] {
+    let ahead = Vec2::from_angle(angle);
+    let side = ahead.perp() * HEADLIGHT_SIDE;
+    [(ahead * HEADLIGHT_AHEAD + side) * projection::PPU, (ahead * HEADLIGHT_AHEAD - side) * projection::PPU]
 }
 
 #[derive(Message, Clone, Copy, Debug)]
@@ -131,7 +145,7 @@ pub struct BeamImage(pub Handle<Image>);
 impl FromWorld for BeamImage {
     fn from_world(world: &mut World) -> Self {
         let mut images = world.resource_mut::<Assets<Image>>();
-        Self(images.add(textures::headlight_cone(92, 0.32).to_image()))
+        Self(images.add(textures::headlight_cone(92, 0.24).to_image()))
     }
 }
 
@@ -157,13 +171,7 @@ pub fn spawn_car(
             Car { state: CarState::new(pos, heading), spec, input: CarInput::default(), health: 100.0, kind },
         ))
         .id();
-    let beam = commands
-        .spawn((
-            Sprite::from_image(beam.clone()),
-            Anchor(Vec2::new(-0.5, 0.0)),
-            Transform::default(),
-        ))
-        .id();
+    let beams = [0, 1].map(|_| commands.spawn((Sprite::from_image(beam.clone()), Anchor(Vec2::new(-0.5, 0.0)), Transform::default())).id());
     // The pivot squashes the turned beam, like the stacks; children inherit the car's place.
     let pivot = commands
         .spawn((
@@ -171,9 +179,9 @@ pub fn spawn_car(
             Visibility::Hidden,
             ChildOf(car),
         ))
-        .add_child(beam)
+        .add_children(&beams)
         .id();
-    commands.entity(car).insert(Headlights { pivot, beam });
+    commands.entity(car).insert(Headlights { pivot, beams });
     car
 }
 
@@ -362,11 +370,31 @@ fn update_headlights(
         if let Ok(mut visibility) = pivots.get_mut(lights.pivot) {
             *visibility = if on { Visibility::Inherited } else { Visibility::Hidden };
         }
-        if let Ok(mut transform) = beams.get_mut(lights.beam) {
-            // The pivot squashes; the beam turns in the camera's frame before that.
-            let angle = projection::camera_angle(car.state.heading);
-            transform.rotation = Quat::from_rotation_z(angle);
-            transform.translation = (Vec2::from_angle(angle) * 10.0 * projection::PPU).extend(0.0);
+        // The pivot squashes; the beams turn in the camera's frame before that.
+        let angle = projection::camera_angle(car.state.heading);
+        for (beam, offset) in lights.beams.iter().zip(beam_offsets(angle)) {
+            if let Ok(mut transform) = beams.get_mut(*beam) {
+                transform.rotation = Quat::from_rotation_z(angle);
+                transform.translation = offset.extend(0.0);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_beams_start_at_the_two_headlights() {
+        let angle = 0.9;
+        let [left, right] = beam_offsets(angle);
+        let ahead = Vec2::from_angle(angle);
+        // Both the same way ahead of the car, one each side of its center line.
+        assert!((left.dot(ahead) - right.dot(ahead)).abs() < 1e-4);
+        assert!(left.dot(ahead) > 0.0);
+        let apart = left - right;
+        assert!(apart.dot(ahead).abs() < 1e-4, "side by side");
+        assert!((apart.length() - 2.0 * HEADLIGHT_SIDE * projection::PPU).abs() < 1e-4);
     }
 }
