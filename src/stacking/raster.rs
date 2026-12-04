@@ -77,6 +77,17 @@ pub fn rasterize(sheet: &SliceSheet, params: StackParams, outline: Option<Rgba>)
 }
 
 pub fn rasterize_fit(sheet: &SliceSheet, params: StackParams, outline: Option<Rgba>, fit: Fit) -> StackImage {
+    rasterize_inner(sheet, params, outline, fit, false)
+}
+
+/// The stack mirrored in the ground, as a wet street shows it: slices hang
+/// down from the ground point instead of rising, and the ones nearest the
+/// ground are drawn last. No outline.
+pub fn rasterize_reflection(sheet: &SliceSheet, params: StackParams) -> StackImage {
+    rasterize_inner(sheet, params, None, Fit::Tight, true)
+}
+
+fn rasterize_inner(sheet: &SliceSheet, params: StackParams, outline: Option<Rgba>, fit: Fit, mirror: bool) -> StackImage {
     assert!(params.squash > 0.0, "squash must be positive");
     assert!(params.spacing >= 0.0, "spacing must not be negative");
 
@@ -105,12 +116,13 @@ pub fn rasterize_fit(sheet: &SliceSheet, params: StackParams, outline: Option<Rg
 
     let width = 2 * (reach_x + pad);
     let height = 2 * (reach_y + pad) + max_lift;
-    let origin = (pad + reach_x, pad + max_lift + reach_y);
+    let origin = (pad + reach_x, pad + reach_y + if mirror { 0 } else { max_lift });
     let mut pixels = vec![CLEAR; width * height];
 
-    for z in 0..sheet.count {
+    let order: Box<dyn Iterator<Item = usize>> = if mirror { Box::new((0..sheet.count).rev()) } else { Box::new(0..sheet.count) };
+    for z in order {
         let lifted = lift(z, params.spacing);
-        let center_y = origin.1 - lifted;
+        let center_y = if mirror { origin.1 + lifted } else { origin.1 - lifted };
         for dy in center_y - reach_y..center_y + reach_y {
             let qy = (dy as f32 + 0.5 - center_y as f32 - bias) / params.squash;
             for dx in origin.0 - reach_x..origin.0 + reach_x {
@@ -170,6 +182,28 @@ mod tests {
     use super::*;
     use crate::stacking::sheet::{Voxel, VoxelModel};
     use std::f32::consts::FRAC_PI_2;
+
+    #[test]
+    fn reflections_hang_below_the_ground_point_top_slice_lowest() {
+        let mut model = VoxelModel::new(4, 4, 6);
+        for z in 0..6 {
+            model.fill(0, 3, 0, 3, z, z, Voxel::glow(40 * z as u8, 10, 200));
+        }
+        let sheet = model.to_slice_sheet();
+        let params = StackParams::new(0.0, 0.6, 1.0);
+        let up = rasterize(&sheet, params, None);
+        let down = rasterize_reflection(&sheet, params);
+        assert_eq!((up.width, up.height), (down.width, down.height));
+        let (_, top, _, bottom) = down.opaque_bounds().unwrap();
+        // Same footprint at the ground point, then hanging down by the stack height.
+        assert!(top <= down.origin.1 && bottom >= down.origin.1 + 5);
+        let x = down.origin.0;
+        assert_eq!(down.get(x, bottom), [200, 10, 200, 255], "the top slice ends lowest");
+        let (_, up_top, _, _) = up.opaque_bounds().unwrap();
+        assert_eq!(up.get(x, up_top), [200, 10, 200, 255]);
+        // The slice at the ground covers the rest where they overlap.
+        assert_eq!(down.get(x, down.origin.1), [0, 10, 200, 255]);
+    }
 
     /// A solid box with a distinct color per slice and per corner row, so any
     /// misplaced pixel changes the picture.

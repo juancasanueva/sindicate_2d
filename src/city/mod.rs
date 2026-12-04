@@ -13,8 +13,10 @@ use crate::art::textures;
 use crate::game::{GameRng, GameSet};
 use crate::player::Player;
 use crate::projection::{self, PPU, z};
+use crate::stacking::raster::{StackImage, rasterize_reflection};
 use crate::stacking::render::{
-    Baked, Depth, DynamicStack, WorldPos, bake, draw_static, dynamic_stack, static_sprite, static_stack, upload_static,
+    Baked, Depth, DynamicStack, WorldPos, bake, draw_static, dynamic_stack, stack_params, static_sprite, static_stack, upload,
+    upload_static,
 };
 use crate::stacking::sheet::SliceSheet;
 use crate::util::par::par_map;
@@ -101,11 +103,12 @@ fn spawn_city(
     // Buildings are the bulk of startup work: draw them on every core, upload here.
     let drawn = par_map(spots, |(rect, floors, seed)| {
         let size = rect.size() * PPU;
-        let model = models::building(size.x as usize, size.y as usize, floors, &mut Rng::new(seed));
-        (rect, draw_static(&model.to_slice_sheet(), facing_south))
+        let sheet = models::building(size.x as usize, size.y as usize, floors, &mut Rng::new(seed)).to_slice_sheet();
+        (rect, draw_static(&sheet, facing_south), mirrored(&sheet, facing_south, rect.center()))
     });
-    for (rect, stack) in drawn {
+    for (rect, stack, mirror) in drawn {
         let center = rect.center();
+        commands.spawn(reflection(&mut images, &mirror, center));
         let baked = upload_static(&mut images, &stack);
         let screen_rect = baked.screen_rect(projection::to_screen(center));
         let building = Building { rect, screen_rect, depth: projection::depth(center) };
@@ -116,7 +119,9 @@ fn spawn_city(
     let pool = images.add(textures::light_pool(34.0 * PPU, [255, 186, 96], 0.42).to_image());
     let streak = images.add(textures::reflection_streak(36, [255, 196, 110]).to_image());
     for spot in &layout.lamps {
-        commands.spawn(static_stack(&mut images, &lamp, spot.facing.vec().to_angle(), spot.pos));
+        let heading = spot.facing.vec().to_angle();
+        commands.spawn(reflection(&mut images, &mirrored(&lamp, heading, spot.pos), spot.pos));
+        commands.spawn(static_stack(&mut images, &lamp, heading, spot.pos));
         let head = spot.pos + spot.facing.vec() * 5.5;
         commands.spawn((WorldPos(head), Depth::Fixed(z::LIGHT), Sprite::from_image(pool.clone()), Transform::default()));
         commands.spawn((
@@ -129,17 +134,22 @@ fn spawn_city(
     }
 
     // Small props: one baked image per kind (palms get a few variants).
-    let mut variants: Vec<(PropKind, Baked)> = Vec::new();
+    let mut variants: Vec<(PropKind, SliceSheet, f32, Baked)> = Vec::new();
     let mut prop_rng = Rng::new(77);
+    let mut add = |kind, sheet: SliceSheet, heading, images: &mut Assets<Image>| {
+        let baked = bake(images, &sheet, heading);
+        variants.push((kind, sheet, heading, baked));
+    };
     for _ in 0..4 {
-        variants.push((PropKind::Palm, bake(&mut images, &models::palm(&mut prop_rng).to_slice_sheet(), 0.0)));
+        add(PropKind::Palm, models::palm(&mut prop_rng).to_slice_sheet(), 0.0, &mut images);
     }
-    variants.push((PropKind::Bin, bake(&mut images, &models::trash_bin().to_slice_sheet(), facing_south)));
-    variants.push((PropKind::Hydrant, bake(&mut images, &models::hydrant().to_slice_sheet(), facing_south)));
-    variants.push((PropKind::NewsBox, bake(&mut images, &models::news_box().to_slice_sheet(), facing_south)));
+    add(PropKind::Bin, models::trash_bin().to_slice_sheet(), facing_south, &mut images);
+    add(PropKind::Hydrant, models::hydrant().to_slice_sheet(), facing_south, &mut images);
+    add(PropKind::NewsBox, models::news_box().to_slice_sheet(), facing_south, &mut images);
     for prop in &layout.props {
-        let options: Vec<&Baked> = variants.iter().filter(|(k, _)| *k == prop.kind).map(|(_, b)| b).collect();
-        let baked = options[(prop.seed % options.len() as u64) as usize];
+        let options: Vec<_> = variants.iter().filter(|(k, ..)| *k == prop.kind).collect();
+        let (_, sheet, heading, baked) = options[(prop.seed % options.len() as u64) as usize];
+        commands.spawn(reflection(&mut images, &mirrored(sheet, *heading, prop.pos), prop.pos));
         commands.spawn(static_sprite(baked, prop.pos));
     }
 
@@ -154,6 +164,16 @@ fn spawn_city(
     for spot in &layout.parking {
         spawn_civilian(&mut commands, &mut images, &car_art, &beam, &mut rng.0, spot.pos, spot.heading);
     }
+}
+
+/// A stack standing at `pos`, mirrored in the wet street around it.
+fn mirrored(sheet: &SliceSheet, heading: f32, pos: Vec2) -> StackImage {
+    textures::wet_reflection(&rasterize_reflection(sheet, stack_params(heading)), projection::to_screen(pos), textures::wetness)
+}
+
+fn reflection(images: &mut Assets<Image>, mirror: &StackImage, pos: Vec2) -> impl Bundle + use<> {
+    let (image, anchor) = upload(images, mirror);
+    (WorldPos(pos), Depth::Fixed(z::REFLECTION), Sprite::from_image(image), anchor, Transform::default())
 }
 
 /// A traffic signal stack; its frame shows the light for its axis.

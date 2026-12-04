@@ -69,11 +69,14 @@ pub mod palette {
         Voxel::glow(255, 214, 150),
         Voxel::glow(150, 210, 255),
     ];
-    pub const NEON: [Voxel; 3] = [
+    pub const NEON: [Voxel; 5] = [
         Voxel::glow(255, 60, 170),
         Voxel::glow(60, 230, 255),
         Voxel::glow(255, 120, 40),
+        Voxel::glow(110, 255, 140),
+        Voxel::glow(180, 100, 255),
     ];
+    pub const SIGN_BACK: Voxel = Voxel::solid(22, 18, 32);
 
     pub const POLE: Voxel = Voxel::solid(56, 60, 70);
     pub const LAMP: Voxel = Voxel::glow(255, 196, 110);
@@ -362,6 +365,17 @@ pub fn building(w: usize, d: usize, floors: usize, rng: &mut Rng) -> VoxelModel 
         }
     }
 
+    // Upright neon signs, only on the walls the camera sees: south (+y) and
+    // east (x = 0, since the model is turned half a circle to face south).
+    if floors >= 3 {
+        if rng.chance(0.6) {
+            neon_sign(&mut m, rng, Wall::South, top);
+        }
+        if rng.chance(0.45) {
+            neon_sign(&mut m, rng, Wall::East, top);
+        }
+    }
+
     if rng.chance(0.55) {
         let neon = *rng.pick(&NEON);
         let x0 = rng.range_i32(4, (wi / 3).max(4));
@@ -384,6 +398,43 @@ pub fn building(w: usize, d: usize, floors: usize, rng: &mut Rng) -> VoxelModel 
         m.fill(x, x + bw - 1, y, y + bd - 1, top + 1, top + 4, ROOF_DETAIL);
     }
     m
+}
+
+#[derive(Clone, Copy)]
+enum Wall {
+    South,
+    East,
+}
+
+/// A tall sign flat on a wall: a neon tube frame around a dark panel with
+/// rows of lit glyph strokes.
+fn neon_sign(m: &mut VoxelModel, rng: &mut Rng, wall: Wall, top: i32) {
+    use palette::*;
+    const WIDTH: i32 = 12;
+    let length = match wall {
+        Wall::South => m.w,
+        Wall::East => m.d,
+    } as i32;
+    if length < WIDTH + 8 || top < 24 {
+        return;
+    }
+    let (tube, glyph) = (*rng.pick(&NEON), *rng.pick(&NEON));
+    let a0 = rng.range_i32(3, length - WIDTH - 3);
+    let z0 = rng.range_i32(9, 13);
+    let z1 = (z0 + rng.range_i32(12, 28)).min(top - 3);
+    let mut put = |along: i32, z: i32, voxel: Voxel| match wall {
+        Wall::South => m.set(along, m.d as i32 - 1, z, Some(voxel)),
+        Wall::East => m.set(0, along, z, Some(voxel)),
+    };
+    for z in z0..=z1 {
+        // One glyph per three rows, a random stroke pattern across.
+        let strokes = rng.next_u64();
+        for i in 0..WIDTH {
+            let edge = i == 0 || i == WIDTH - 1 || z == z0 || z == z1;
+            let lit = (z - z0) % 3 != 0 && (strokes >> i) & 1 == 1;
+            put(a0 + i, z, if edge { tube } else if lit { glyph } else { SIGN_BACK });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -421,6 +472,25 @@ mod tests {
             let lamps = palette::SIGNAL.iter().filter(|&&s| traffic_signal(lit).get(22, 0, [27, 30, 33][lit]) == Some(s)).count();
             assert_eq!(lamps, 1);
         }
+    }
+
+    #[test]
+    fn neon_signs_hang_only_on_walls_the_camera_sees() {
+        let mut signs = 0;
+        for seed in 0..30 {
+            let b = building(60, 50, 6, &mut Rng::new(seed));
+            for z in 9..b.h {
+                for y in 0..b.d {
+                    for x in 0..b.w {
+                        if b.get(x, y, z) == Some(palette::SIGN_BACK) {
+                            assert!(y == b.d - 1 || x == 0, "sign at {x},{y},{z}");
+                            signs += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(signs > 0);
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub const YAW: f32 = -FRAC_PI_4;
 /// Fixed draw layers. Sorted objects live around `OBJECTS`.
 pub mod z {
     pub const GROUND: f32 = 0.0;
+    /// Objects mirrored in the wet street.
+    pub const REFLECTION: f32 = 0.5;
     pub const DECAL: f32 = 1.0;
     pub const LIGHT: f32 = 2.0;
     pub const OBJECTS: f32 = 30.0;

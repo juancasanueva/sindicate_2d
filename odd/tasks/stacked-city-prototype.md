@@ -11,6 +11,10 @@ Branch: feat/stacked-city-prototype · Delivery: ask-on-risk · Test runner: `ca
 - S7 (L9): "Street life" — pedestrians on sidewalks, traffic stops at traffic lights, honking, people react to carjackings and crashes.
 - S8 (L9): "Action" — on-foot shooting (click), player health, police get out and shoot back, ragdoll-style knockdowns.
 - S9 (L9): "HUD & mood" — health and heat bars, minimap with GPS distance, job prompt box, warmer amber-and-blue grade; our own layout and styling.
+- S10 (L18): "Wet streets" — mirror-like reflections of buildings, lamps and neon in the wet asphalt, puddle ripples, more neon signs on buildings.
+- S11 (L18): "Car damage" — crashes dent and smoke cars, wrecks catch fire and explode, police ram and box the player in.
+- S12 (L18): "Weapons & gear" — several weapons switched with Q, ammo, body armour, guns dropped by downed police.
+- S13 (L18): "Story & dialogue" — an original contact gives jobs in dialogue boxes (Space to continue), a debt to pay off, jobs told as a short story. Boundary: original names, characters, setting and story; nothing taken from the reference's premise.
 - S4 (assumption, from stacked-sprite skill): rotate→squash→lift per slice, nearest sampling, lift round(z*spacing), sort whole stacks by ground y, whole-pixel positions, outline once on the finished stack, static stacks baked once.
 
 ## Design
@@ -33,6 +37,11 @@ Branch: feat/stacked-city-prototype · Delivery: ask-on-risk · Test runner: `ca
 - [x] T9 S8 inline: health, hitscan shooting, police officers on foot, knockdowns, going down + respawn.
 - [x] T10 S9 inline: bars, rotated minimap + GPS distance, job box, color grade + bloom.
 
+- [x] T11 S10 inline: reflections in wet asphalt, puddle ripples, neon signs. Commit: see L19.
+- [ ] T12 S11 inline: car health, dents/smoke/fire/explosion, police ramming and boxing in.
+- [ ] T13 S12 inline: weapon set with Q, ammo, armour, pickups from downed police.
+- [ ] T14 S13 inline: contact, dialogue box with Space, debt, story-told jobs.
+
 ## Log
 
 - L1 (2026-12-04): "I want to make a 2d game like this one: https://frostpunchgames.itch.io/rainy-corner using 2d stacked-sprites and in Rust with Bevy"
@@ -52,3 +61,5 @@ Branch: feat/stacked-city-prototype · Delivery: ask-on-risk · Test runner: `ca
 - L15: Reproduced with `SINDICATE_DEMO=sort` (tall building, magenta probes that must be hidden): a probe beside the south-west corner drew over the wall. Causes: only the feet were tested against the building's screen box, and the two side corners fell back to single-point depth. Fix: overlap test on the whole sprite box, exact rule (in front only past the south or east wall), depth placed between the buildings it must sit over and under. Also fleeing people ran into the 6-unit alleys between a block's buildings and looked like they stood on low roofs; walls are now one rect per block. 82 tests; sort demo and drive/shoot frames clean.
 - L16 (2026-12-04): "i still see some persons that to do have the correct z because they show through buildings when they sould be hidden because theya are behind" / "its not the fade" (screenshot: people standing on roofs).
 - L17: Cause: the relaunched game was a stale binary (`cargo test`/`clippy` after the alley change don't relink `target/debug/sindicate`), so alleys were still open; people in the gaps between a block's buildings show over the lower roof. Proof: `SINDICATE_ZCHECK` (validated: 217 reports with sorting off) found 0 errors on the current build with a crowd on every sidewalk, running, in a live window and in drive/shoot runs; reopening alleys reproduced people on roof edges, closing them removed it. Always `cargo build` before launching.
+- L18 (2026-12-04): "it works!" (z-order fix 74ab71a). Then: "make it more like the rainy corner game" → user picked all four: "Wet streets, Car damage, Weapons & gear, Story & dialogue". Route: inline, one unit after another (shared HUD, game and combat files make parallel writers collide; one target dir).
+- L19: T11 verified: 89 tests (mirrored stack hangs below the ground point with the top slice lowest; wetness puddle > road > sidewalk > 0 = block; reflections fade with distance, lights brightest, dry ground shows nothing; ripples hollow and squashed, grow then vanish; neon signs only on the south and east walls). Offscreen frames: lit windows smear down the road in front of buildings, puddles ring under rain, upright neon signs on facades. Static stacks only (buildings, lamps, props); cars and people have no reflection yet.

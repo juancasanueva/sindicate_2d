@@ -9,7 +9,8 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use crate::city::layout::{BLOCK, CityLayout, ROAD_HALF, SIDEWALK, city_size, nearest_line};
 use crate::projection::{PPU, SQUASH, from_screen, to_camera, to_screen};
 use crate::util::par::par_map;
-use crate::stacking::sheet::Rgba;
+use crate::stacking::raster::StackImage;
+use crate::stacking::sheet::{CLEAR, Rgba};
 
 pub struct Canvas {
     pub w: usize,
@@ -113,10 +114,8 @@ pub fn ground(_layout: &CityLayout) -> (Canvas, Vec2) {
             let on_h = ly.abs() <= ROAD_HALF;
 
             if on_v || on_h {
-                let wet = noise(wx, wy, 26.0, 11) * 0.7 + noise(wx, wy, 9.0, 12) * 0.3;
-                let wet_above = noise(wx, wy + 1.4, 26.0, 11) * 0.7 + noise(wx, wy + 1.4, 9.0, 12) * 0.3;
-                if wet > 0.7 {
-                    if wet_above <= 0.7 { tint(SHEEN, grain) } else { tint(PUDDLE, grain) }
+                if puddle(wx, wy) > PUDDLE_LEVEL {
+                    if puddle(wx, wy + 1.4) <= PUDDLE_LEVEL { tint(SHEEN, grain) } else { tint(PUDDLE, grain) }
                 } else if center_line(on_v, on_h, lx, wy) || center_line(on_h, on_v, ly, wx) {
                     tint(LINE, grain)
                 } else if crosswalk(on_v, on_h, lx, ly) || crosswalk(on_h, on_v, ly, lx) {
@@ -141,6 +140,99 @@ pub fn ground(_layout: &CityLayout) -> (Canvas, Vec2) {
         .collect::<Vec<Rgba>>()
     });
     (Canvas { w: width, h: height, px: rows.concat() }, min)
+}
+
+const PUDDLE_LEVEL: f32 = 0.7;
+
+/// Standing water on the roads: puddles are where this passes `PUDDLE_LEVEL`.
+fn puddle(wx: f32, wy: f32) -> f32 {
+    noise(wx, wy, 26.0, 11) * 0.7 + noise(wx, wy, 9.0, 12) * 0.3
+}
+
+/// How well the ground at a world point mirrors things: puddles fully, the
+/// wet road and sidewalks partly, the ground inside blocks not at all.
+pub fn wetness(world: Vec2) -> f32 {
+    let size = city_size();
+    let inside = |c: f32| (-ROAD_HALF..=size + ROAD_HALF).contains(&c);
+    if !inside(world.x) || !inside(world.y) {
+        return 0.0;
+    }
+    let lx = (world.x - nearest_line(world.x) as f32 * BLOCK).abs();
+    let ly = (world.y - nearest_line(world.y) as f32 * BLOCK).abs();
+    if lx <= ROAD_HALF || ly <= ROAD_HALF {
+        if puddle(world.x, world.y) > PUDDLE_LEVEL { 1.0 } else { 0.45 }
+    } else if lx <= ROAD_HALF + SIDEWALK || ly <= ROAD_HALF + SIDEWALK {
+        0.25
+    } else {
+        0.0
+    }
+}
+
+/// Turns a stack drawn by `rasterize_reflection` into its image on the wet
+/// street around `ground` (the object's ground point, in screen pixels): dim
+/// and cold, fading with distance, brightest for lights, wobbling a pixel
+/// left and right like disturbed water, and only where `wet` (usually
+/// `wetness`) says the ground mirrors.
+pub fn wet_reflection(mirror: &StackImage, ground: Vec2, wet: impl Fn(Vec2) -> f32) -> StackImage {
+    const MAX_ALPHA: f32 = 0.6;
+    const WATER: [f32; 3] = [14.0, 18.0, 34.0];
+    /// Lights smear down the wet street: weight of a light seen 0..3 rows up.
+    const SMEAR: [f32; 4] = [1.0, 0.7, 0.45, 0.25];
+    let (ox, oy) = (mirror.origin.0 as f32, mirror.origin.1 as f32);
+    let reach = (mirror.height as f32 - oy) * 0.85 + 1.0;
+    let is_light = |c: Rgba| c[3] > 0 && 0.3 * c[0] as f32 + 0.6 * c[1] as f32 + 0.1 * c[2] as f32 > 140.0;
+    let mut out = StackImage { pixels: vec![CLEAR; mirror.pixels.len()], ..mirror.clone() };
+    for y in 0..mirror.height {
+        let wobble = ((y as f32 * 0.35).sin() * 1.1).round() as i32;
+        for x in 0..mirror.width {
+            let sx = x as i32 + wobble;
+            if sx < 0 || sx as usize >= mirror.width {
+                continue;
+            }
+            let sx = sx as usize;
+            // This pixel, or a light a few rows nearer the object smeared down.
+            let own = mirror.get(sx, y);
+            let mut best = (own, if is_light(own) { 1.0 } else if own[3] > 0 { 0.55 } else { 0.0 });
+            for (k, weight) in SMEAR.iter().enumerate().skip(1) {
+                if y >= k && is_light(mirror.get(sx, y - k)) && *weight > best.1 {
+                    best = (mirror.get(sx, y - k), *weight);
+                }
+            }
+            let (c, strength) = best;
+            if strength == 0.0 {
+                continue;
+            }
+            let fade = (1.0 - (y as f32 - oy).max(0.0) / reach).max(0.0);
+            let world = from_screen(ground + Vec2::new(x as f32 + 0.5 - ox, oy - y as f32 - 0.5));
+            let a = dither(fade * strength * wet(world), x, y, 4.0) * MAX_ALPHA;
+            if a <= 0.0 {
+                continue;
+            }
+            // Lights keep their color; walls turn into a darker mass of water.
+            let (mix, gain) = if is_light(c) { (0.15, 1.0) } else { (0.55, 0.75) };
+            let channel = |i: usize| ((c[i] as f32 * (1.0 - mix) + WATER[i] * mix) * gain) as u8;
+            out.pixels[y * mirror.width + x] = [channel(0), channel(1), channel(2), (a * 255.0) as u8];
+        }
+    }
+    out
+}
+
+/// A rain ripple: a thin squashed ring of `radius` screen pixels.
+pub fn ripple(radius: f32) -> Canvas {
+    let w = (radius * 2.0).ceil() as usize + 2;
+    let h = (radius * 2.0 * SQUASH).ceil() as usize + 2;
+    let mut canvas = Canvas::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (x as f32 + 0.5 - w as f32 / 2.0) / radius;
+            let dy = (y as f32 + 0.5 - h as f32 / 2.0) / (radius * SQUASH);
+            let d = (dx * dx + dy * dy).sqrt();
+            if (d - 1.0).abs() < 0.5 / radius.min(3.0) + 0.12 {
+                canvas.set(x, y, [150, 175, 225, 150]);
+            }
+        }
+    }
+    canvas
 }
 
 /// Dashed center line on a straight road (not inside an intersection).
@@ -288,6 +380,60 @@ pub fn drop_marker(half: f32) -> Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn road_point(puddled: bool) -> Vec2 {
+        let mut x = 0.0;
+        loop {
+            let p = Vec2::new(BLOCK + x, BLOCK * 0.5);
+            let p = Vec2::new(nearest_line(p.x) as f32 * BLOCK, p.y + x);
+            if (puddle(p.x, p.y) > PUDDLE_LEVEL) == puddled {
+                return p;
+            }
+            x += 1.0;
+        }
+    }
+
+    #[test]
+    fn puddles_mirror_best_and_blocks_not_at_all() {
+        let (puddle_at, road_at) = (road_point(true), road_point(false));
+        let sidewalk = Vec2::new(BLOCK + ROAD_HALF + SIDEWALK * 0.5, BLOCK * 0.5);
+        let block = Vec2::new(BLOCK * 0.5, BLOCK * 0.5);
+        assert!(wetness(puddle_at) > wetness(road_at));
+        assert!(wetness(road_at) > wetness(sidewalk));
+        assert!(wetness(sidewalk) > 0.0);
+        assert_eq!(wetness(block), 0.0);
+        assert_eq!(wetness(Vec2::splat(-500.0)), 0.0);
+    }
+
+    #[test]
+    fn reflections_fade_with_distance_and_keep_lights_brightest() {
+        // A tall column: dull, with a light from row 20 down.
+        let (w, h) = (6, 80);
+        let mut pixels = vec![[80, 80, 90, 255]; w * h];
+        for p in pixels.iter_mut().skip(w * 20) {
+            *p = [255, 220, 120, 255];
+        }
+        let mirror = StackImage { width: w, height: h, origin: (3, 0), pixels };
+        // Evenly wet ground, so only distance and brightness change the alpha.
+        let out = wet_reflection(&mirror, Vec2::ZERO, |_| 1.0);
+        assert!(wet_reflection(&mirror, Vec2::ZERO, |_| 0.0).pixels.iter().all(|p| p[3] == 0), "dry ground shows nothing");
+        let row_alpha = |y: usize| (0..w).map(|x| out.get(x, y)[3] as u32).sum::<u32>();
+        let near: u32 = (20..28).map(row_alpha).sum();
+        let far: u32 = (50..58).map(row_alpha).sum();
+        assert!(near > far, "{near} {far}");
+        let light: u32 = (20..26).map(row_alpha).sum();
+        let dull: u32 = (12..18).map(row_alpha).sum();
+        assert!(light > dull, "{light} {dull}");
+        assert!(out.pixels.iter().all(|p| p[3] <= 160), "never opaque");
+    }
+
+    #[test]
+    fn ripples_are_hollow_squashed_rings() {
+        let ring = ripple(4.0);
+        assert!(ring.w > ring.h);
+        assert_eq!(ring.px[(ring.h / 2) * ring.w + ring.w / 2][3], 0);
+        assert!(ring.px.iter().any(|p| p[3] > 0));
+    }
 
     #[test]
     fn dither_spans_the_full_range() {
