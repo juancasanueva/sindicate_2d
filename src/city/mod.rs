@@ -36,7 +36,7 @@ pub struct Walls(pub Vec<Rect>);
 pub struct Building {
     pub rect: Rect,
     pub screen_rect: Rect,
-    depth: f32,
+    pub depth: f32,
 }
 
 /// True if `p` is in front of the footprint as the camera sees it: past its

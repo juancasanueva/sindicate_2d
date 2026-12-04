@@ -5,6 +5,8 @@
 //!   `SINDICATE_SHOT_AT` seconds (default 4) and quits.
 //! - `SINDICATE_DEMO=drive` gets into the nearest car and drives in a circle.
 //! - `SINDICATE_DEMO=sort` stands people around one tall building: magenta ones behind it (must be hidden), uniformed ones in front.
+//! - `SINDICATE_DEMO=sortall` puts a person every 3 units along every sidewalk (`SINDICATE_SORT_RUN=1` makes them run).
+//! - `SINDICATE_ZCHECK=1` logs every sprite drawn over a building that should hide it.
 //! - `SINDICATE_DEMO=shoot` fires at the nearest bystander until the police turn up.
 
 use bevy::camera::RenderTarget;
@@ -28,6 +30,12 @@ impl Plugin for DebugPlugin {
             app.insert_resource(Capture { path, at, taken: None, target: Handle::default() })
                 .add_systems(PostStartup, render_offscreen)
                 .add_systems(Update, capture);
+        }
+        if std::env::var("SINDICATE_ZCHECK").is_ok() {
+            app.add_systems(Update, zcheck.after(GameSet::Present));
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("sortall") {
+            app.add_systems(PostStartup, demo_sort_all);
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("sort") {
             app.add_systems(PostStartup, demo_sort);
@@ -170,3 +178,73 @@ fn demo_sort(
     player.into_inner().0 = Vec2::new(c.x - 60.0, rect.min.y - 60.0);
 }
 
+
+type Checked<'a> = (Entity, &'a WorldPos, &'a crate::stacking::render::Depth, &'a Transform, Option<&'a Name>);
+
+/// Logs every sprite drawn over a building that should hide it.
+fn zcheck(
+    mut reported: Local<usize>,
+    images: Res<Assets<Image>>,
+    buildings: Query<(&crate::city::Building, &Sprite)>,
+    things: Query<Checked, Without<crate::city::Building>>,
+) {
+    if *reported > 40 {
+        return;
+    }
+    let opaque = |b: &crate::city::Building, sprite: &Sprite, p: Vec2| -> bool {
+        let Some(image) = images.get(&sprite.image) else { return false };
+        let (x, y) = ((p.x - b.screen_rect.min.x) as i64, (b.screen_rect.max.y - p.y) as i64);
+        let w = image.width() as i64;
+        if x < 0 || y < 0 || x >= w || y >= image.height() as i64 {
+            return false;
+        }
+        image.data.as_ref().is_some_and(|d| d[((y * w + x) * 4 + 3) as usize] > 0)
+    };
+    for (entity, pos, depth, transform, name) in &things {
+        if !matches!(depth, crate::stacking::render::Depth::Sorted) {
+            continue;
+        }
+        let body = transform.translation.truncate() + Vec2::Y * 12.0;
+        for (b, sprite) in &buildings {
+            if crate::city::in_front_of(b.rect, pos.0) || transform.translation.z < b.depth || !opaque(b, sprite, body) {
+                continue;
+            }
+            *reported += 1;
+            let overlaps: Vec<_> = buildings
+                .iter()
+                .filter(|(o, _)| o.screen_rect.contains(body))
+                .map(|(o, _)| (o.rect, o.depth, crate::city::in_front_of(o.rect, pos.0)))
+                .collect();
+            warn!(
+                "zcheck {entity:?} {:?} at {} screen {} z {} over building {:?} depth {}; overlaps {:?}",
+                name.map(|n| n.as_str()),
+                pos.0,
+                transform.translation.truncate(),
+                transform.translation.z,
+                b.rect,
+                b.depth,
+                overlaps
+            );
+        }
+    }
+}
+
+/// A person every 3 units along every sidewalk, for `zcheck`; with
+/// `SINDICATE_SORT_RUN` they all run off in different directions.
+fn demo_sort_all(mut commands: Commands, mut images: ResMut<Assets<Image>>, art: Res<crate::player::PersonArt>) {
+    use crate::city::layout::GRID;
+    for bx in 0..GRID {
+        for by in 0..GRID {
+            let rect = crate::street::ring(IVec2::new(bx, by));
+            let steps = (2.0 * (rect.width() + rect.height()) / 3.0) as usize;
+            for i in 0..steps {
+                let (pos, _) = crate::street::ring_point(rect, i as f32 * 3.0);
+                let person = commands.spawn(crate::stacking::render::dynamic_stack(&mut images, art.people[0].clone(), pos, 0.0)).id();
+                if std::env::var("SINDICATE_SORT_RUN").is_ok() {
+                    let vel = Vec2::from_angle(i as f32 * 2.399) * 60.0;
+                    commands.entity(person).insert((crate::player::Gait::default(), crate::player::Fleeing { vel, ttl: 60.0 }));
+                }
+            }
+        }
+    }
+}
