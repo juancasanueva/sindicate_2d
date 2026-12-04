@@ -1,0 +1,210 @@
+//! Driving brains: lane-following traffic and grid-routing police. Pure
+//! functions that turn a car state and a goal into a `CarInput`.
+
+use std::f32::consts::{PI, TAU};
+
+use bevy::math::Vec2;
+
+use super::physics::{CarInput, CarState};
+use crate::city::layout::{BLOCK, Dir, GRID, ROAD_HALF, lane_point, nearest_line, on_grid};
+use crate::util::rng::Rng;
+
+pub fn wrap_angle(a: f32) -> f32 {
+    (a + PI).rem_euclid(TAU) - PI
+}
+
+/// Steers towards `target`, slowing down for sharp turns.
+pub fn seek(state: &CarState, target: Vec2, cruise: f32) -> CarInput {
+    let to = target - state.pos;
+    let desired = to.y.atan2(to.x);
+    let diff = wrap_angle(desired - state.heading);
+    let sharpness = diff.abs() / PI;
+    let target_speed = cruise * (1.0 - sharpness * 1.6).max(0.25);
+    let speed = state.forward_speed();
+    CarInput {
+        throttle: ((target_speed - speed) / 25.0).clamp(-1.0, 1.0),
+        steer: (diff * 2.4).clamp(-1.0, 1.0),
+        handbrake: false,
+    }
+}
+
+/// Index of the next road line crossed when travelling `dir` from `along`
+/// (a coordinate on the travel axis).
+pub fn next_crossing(dir: Dir, along: f32) -> i32 {
+    let cell = along / BLOCK;
+    match dir {
+        Dir::North | Dir::East => cell.floor() as i32 + 1,
+        Dir::South | Dir::West => cell.ceil() as i32 - 1,
+    }
+}
+
+fn axis(dir: Dir, p: Vec2) -> f32 {
+    if dir.is_vertical() { p.y } else { p.x }
+}
+
+/// A traffic car's route state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Route {
+    pub dir: Dir,
+    /// The road line the car travels on.
+    pub road: i32,
+    /// The road line it will cross next.
+    pub crossing: i32,
+    /// Set while turning: the point just past the intersection on the new lane.
+    pub exit: Option<Vec2>,
+}
+
+impl Route {
+    pub fn new(dir: Dir, road: i32, pos: Vec2) -> Self {
+        Self { dir, road, crossing: next_crossing(dir, axis(dir, pos)), exit: None }
+    }
+
+    /// The point on the lane where it meets the next crossing.
+    pub fn crossing_point(&self) -> Vec2 {
+        lane_point(self.dir, self.road, self.crossing as f32 * BLOCK)
+    }
+
+    pub fn target(&self) -> Vec2 {
+        self.exit.unwrap_or_else(|| self.crossing_point())
+    }
+
+    /// Advances the route as the car moves; picks a turn at each intersection.
+    pub fn update(&mut self, pos: Vec2, rng: &mut Rng) {
+        if let Some(exit) = self.exit {
+            if pos.distance(exit) < 12.0 {
+                self.exit = None;
+            }
+            return;
+        }
+        if pos.distance(self.crossing_point()) < 18.0 || !on_grid(self.crossing) {
+            self.choose_turn(rng);
+        }
+    }
+
+    fn choose_turn(&mut self, rng: &mut Rng) {
+        let at = self.crossing;
+        let options: Vec<Dir> = [self.dir, self.dir, self.dir.left(), self.dir.right()]
+            .into_iter()
+            .filter(|&d| {
+                let road = if d == self.dir { self.road } else { at };
+                let from = if d == self.dir { at } else { self.road };
+                on_grid(road) && on_grid(step(d, from))
+            })
+            .collect();
+        // Dead end at the city edge: turn around.
+        let dir = if options.is_empty() { self.dir.left().left() } else { *rng.pick(&options) };
+
+        if dir == self.dir {
+            self.crossing = step(dir, at);
+        } else if options.is_empty() {
+            self.dir = dir;
+            self.crossing = step(dir, at);
+            self.exit = Some(lane_point(dir, self.road, at as f32 * BLOCK));
+        } else {
+            let from = self.road;
+            self.dir = dir;
+            self.road = at;
+            self.crossing = step(dir, from);
+            let past = from as f32 * BLOCK + axis(dir, dir.vec()) * (ROAD_HALF + 6.0);
+            self.exit = Some(lane_point(dir, at, past));
+        }
+    }
+}
+
+fn step(dir: Dir, line: i32) -> i32 {
+    match dir {
+        Dir::North | Dir::East => line + 1,
+        Dir::South | Dir::West => line - 1,
+    }
+}
+
+/// Where a police car should drive to reach `goal` along the road grid.
+pub fn police_target(pos: Vec2, goal: Vec2) -> Vec2 {
+    if pos.distance(goal) < 110.0 {
+        return goal;
+    }
+    let near_road = |c: f32| (c - nearest_line(c) as f32 * BLOCK).abs() <= ROAD_HALF + 8.0;
+    let (on_v, on_h) = (near_road(pos.x), near_road(pos.y));
+    let (pi, pj) = (nearest_line(pos.x), nearest_line(pos.y));
+    let (gi, gj) = (nearest_line(goal.x), nearest_line(goal.y));
+    let corner = |i: i32, j: i32| Vec2::new(i as f32 * BLOCK, j as f32 * BLOCK);
+    let toward = |from: i32, to: i32| from + (to - from).signum();
+
+    match (on_v, on_h) {
+        (true, true) => {
+            if (pi, pj) == (gi, gj) {
+                goal
+            } else if pj != gj && ((goal.y - pos.y).abs() >= (goal.x - pos.x).abs() || pi == gi) {
+                corner(pi, toward(pj, gj))
+            } else {
+                corner(toward(pi, gi), pj)
+            }
+        }
+        (true, false) => {
+            if pi == gi && near_road(goal.x) { goal } else { corner(pi, nearest_line(pos.y + (goal.y - pos.y).signum() * BLOCK * 0.5)) }
+        }
+        (false, true) => {
+            if pj == gj && near_road(goal.y) { goal } else { corner(nearest_line(pos.x + (goal.x - pos.x).signum() * BLOCK * 0.5), pj) }
+        }
+        (false, false) => goal,
+    }
+    .clamp(Vec2::ZERO, Vec2::splat(GRID as f32 * BLOCK))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::city::layout::on_road;
+    use crate::vehicle::physics::{CarSpec, step as drive};
+
+    #[test]
+    fn wrap_angle_stays_in_range() {
+        assert!((wrap_angle(3.0 * PI) - PI).abs() < 1e-4 || (wrap_angle(3.0 * PI) + PI).abs() < 1e-4);
+        assert!((wrap_angle(0.5) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn next_crossing_is_ahead() {
+        assert_eq!(next_crossing(Dir::North, 1.5 * BLOCK), 2);
+        assert_eq!(next_crossing(Dir::South, 1.5 * BLOCK), 1);
+        assert_eq!(next_crossing(Dir::East, 0.1), 1);
+    }
+
+    #[test]
+    fn seek_turns_towards_a_target_on_the_left() {
+        let state = CarState::new(Vec2::ZERO, 0.0);
+        let input = seek(&state, Vec2::new(10.0, 50.0), 100.0);
+        assert!(input.steer > 0.0 && input.throttle > 0.0);
+    }
+
+    #[test]
+    fn traffic_drives_around_the_grid_on_roads() {
+        let mut rng = Rng::new(9);
+        let start = lane_point(Dir::North, 3, 2.5 * BLOCK);
+        let mut state = CarState::new(start, std::f32::consts::FRAC_PI_2);
+        let mut route = Route::new(Dir::North, 3, start);
+        let mut intersections = 0;
+        let mut last = route.crossing;
+        let dt = 1.0 / 60.0;
+        for _ in 0..60 * 60 {
+            route.update(state.pos, &mut rng);
+            if route.crossing != last {
+                intersections += 1;
+                last = route.crossing;
+            }
+            state = drive(state, seek(&state, route.target(), 85.0), &CarSpec::CIVILIAN, dt);
+            assert!(on_road(state.pos), "left the road at {}", state.pos);
+        }
+        assert!(intersections >= 5, "only crossed {intersections} intersections");
+    }
+
+    #[test]
+    fn police_route_along_roads_towards_the_goal() {
+        let pos = Vec2::new(2.0 * BLOCK, 2.0 * BLOCK);
+        let goal = Vec2::new(2.0 * BLOCK, 6.0 * BLOCK + 40.0);
+        let target = police_target(pos, goal);
+        assert_eq!(target, Vec2::new(2.0 * BLOCK, 3.0 * BLOCK));
+        let close = Vec2::new(2.0 * BLOCK, 2.0 * BLOCK + 60.0);
+        assert_eq!(police_target(pos, close), close);
+    }
+}
