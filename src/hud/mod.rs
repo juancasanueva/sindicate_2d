@@ -10,7 +10,8 @@ use crate::combat::weapons::Arsenal;
 use crate::combat::{Health, MAX_ARMOUR, PLAYER_HP};
 use crate::crime::{Heat, MAX_HEAT};
 use crate::game::{GameSet, dt};
-use crate::jobs::{GOAL, Waypoint, Wallet};
+use crate::jobs::{Waypoint, Wallet};
+use crate::story::Story;
 use crate::player::Player;
 use crate::stacking::render::WorldPos;
 
@@ -177,7 +178,7 @@ fn spawn_hud(mut commands: Commands, minimap: Res<Minimap>) {
 #[allow(clippy::too_many_arguments)]
 fn update_hud(
     time: Res<Time>,
-    wallet: Res<Wallet>,
+    (wallet, story): (Res<Wallet>, Res<Story>),
     heat: Res<Heat>,
     objective: Res<Objective>,
     waypoint: Res<Waypoint>,
@@ -197,7 +198,7 @@ fn update_hud(
             HudText::Cash => format_cash(wallet.cash),
             HudText::Weapon => format!("{}  {ammo}", weapon.spec().name),
             HudText::Objective => objective.0.clone(),
-            HudText::Progress => format!("{} of {} to buy into the syndicate", format_cash(wallet.cash), format_cash(GOAL)),
+            HudText::Progress => story.progress(&wallet),
             HudText::Gps => gps.map_or(String::new(), |m| format!("GPS  {:.0} m", (m / 10.0).round() * 10.0)),
             HudText::Toast => if toast.ttl > 0.0 { toast.text.clone() } else { String::new() },
         };

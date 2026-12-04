@@ -65,6 +65,7 @@ impl Plugin for GamePlugin {
                 StreetPlugin,
                 CombatPlugin,
                 SoundPlugin,
+                crate::story::StoryPlugin,
             ))
             .add_systems(
                 Update,

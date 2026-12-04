@@ -13,6 +13,7 @@ pub mod jobs;
 pub mod player;
 pub mod projection;
 pub mod stacking;
+pub mod story;
 pub mod street;
 pub mod util;
 pub mod vehicle;

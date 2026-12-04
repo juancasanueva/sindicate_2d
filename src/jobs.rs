@@ -1,4 +1,4 @@
-//! The chop shop: bring it stolen cars, get paid.
+//! Vera's shop: bring her the car the job asks for, get paid (see `story`).
 
 use bevy::prelude::*;
 
@@ -12,10 +12,9 @@ use crate::hud::{Objective, Toast};
 use crate::player::Player;
 use crate::projection::{self, z};
 use crate::stacking::render::{Depth, WorldPos};
+use crate::story::{Dialogue, Job, Story};
 use crate::vehicle::{Car, CarKind};
 
-/// Cash needed to buy a seat at the syndicate's table.
-pub const GOAL: i32 = 5000;
 const DROP_RADIUS: f32 = 22.0;
 
 pub struct JobsPlugin;
@@ -62,7 +61,7 @@ fn deliver(
     mut commands: Commands,
     city: Res<City>,
     heat: Res<Heat>,
-    mut wallet: ResMut<Wallet>,
+    (mut story, mut wallet, mut dialogue): (ResMut<Story>, ResMut<Wallet>, ResMut<Dialogue>),
     mut toast: ResMut<Toast>,
     mut rng: ResMut<GameRng>,
     player: Single<(&mut Player, &mut WorldPos, &mut Visibility)>,
@@ -79,26 +78,19 @@ fn deliver(
         toast.show_once("Lose the heat first.");
         return;
     }
-    if car.kind == CarKind::Police {
-        toast.show_once("Nobody buys a cop car.");
+    let job = story.job();
+    if let Err(why) = job.accepts(car.kind, car.health) {
+        toast.show_once(why);
         return;
     }
-    if car.health <= 0.0 {
-        toast.show_once("This wreck is worth nothing.");
-        return;
-    }
-    let payout = 150 + (car.health * 2.5) as i32 + rng.0.range_i32(0, 60);
-    let before = wallet.cash;
-    wallet.cash += payout;
+    let payout = job.payout(car.health, &mut rng.0);
+    let lines = story.finish(payout, &mut wallet);
+    dialogue.open(&lines);
+    toast.show(format!("Vera paid ${payout}"));
     commands.entity(entity).despawn();
     player.driving = None;
     *visibility = Visibility::Inherited;
     pos.0 = Vec2::new(drop.x, nearest_line(drop.y) as f32 * BLOCK - ROAD_HALF - 6.0);
-    if before < GOAL && wallet.cash >= GOAL {
-        toast.show("You bought your seat at the table.");
-    } else {
-        toast.show(format!("Chop shop paid ${payout}"));
-    }
 }
 
 /// Where the GPS points, if anywhere.
@@ -111,25 +103,30 @@ fn set_objective(
     mut waypoint: ResMut<Waypoint>,
     city: Res<City>,
     heat: Res<Heat>,
-    wallet: Res<Wallet>,
+    story: Res<Story>,
     player: Single<(&Player, &WorldPos)>,
     cars: Query<&Car>,
 ) {
     let (player, pos) = player.into_inner();
+    let job = story.job();
+    let wanted = if job == Job::CopCar { CarKind::Police } else { CarKind::Civilian };
     let nearest_car = || {
         cars.iter()
-            .filter(|c| c.kind == CarKind::Civilian && c.health > 0.0)
+            .filter(|c| c.kind == wanted && c.health > 0.0)
             .map(|c| c.state.pos)
             .min_by(|a, b| a.distance(pos.0).total_cmp(&b.distance(pos.0)))
     };
-    (objective.0, waypoint.0) = if wallet.cash >= GOAL {
-        ("The syndicate is yours. Keep driving.".into(), None)
-    } else if player.driving.is_none() {
-        ("Steal a car [E]. The shop pays by condition.".into(), nearest_car())
+    if job == Job::Torch {
+        // The torch job points the GPS at its target itself.
+        objective.0 = story.objective().into();
+        return;
+    }
+    (objective.0, waypoint.0) = if player.driving.is_none() {
+        (story.objective().into(), nearest_car())
     } else if heat.level > 0.0 {
-        ("Lose the cops. The shop won't take a hot car.".into(), None)
+        ("Lose the cops. Vera won't take a hot car.".into(), None)
     } else {
-        ("Drive to the chop shop. Dents cost you.".into(), Some(city.0.garage_drop))
+        ("Drive to Vera's shop. Dents cost you.".into(), Some(city.0.garage_drop))
     };
 }
 

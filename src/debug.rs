@@ -10,6 +10,7 @@
 //! - `SINDICATE_DEMO=shoot` fires at the nearest bystander until the police turn up.
 //! - `SINDICATE_DEMO=wreck` damages the parked cars nearby: dents, smoke, and one that burns and blows up.
 //! - `SINDICATE_DEMO=gear` drops a downed officer's gear by the player, picks it up, switches weapon and fires.
+//! - `SINDICATE_DEMO=story` reads through Vera's lines and does her first three jobs (logged).
 //! - `SINDICATE_DEMO=boxin` sits in a car with heat up and waits for the police to box it in.
 
 use bevy::camera::RenderTarget;
@@ -51,6 +52,9 @@ impl Plugin for DebugPlugin {
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("gear") {
             app.add_systems(Update, demo_gear.before(GameSet::Input));
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("story") {
+            app.add_systems(Update, demo_story.before(GameSet::Input));
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("boxin") {
             app.add_systems(Update, demo_box_in.before(GameSet::Input));
@@ -186,6 +190,57 @@ fn demo_gear(
             shots.write(crate::combat::ShootAt(pos.0 + Vec2::new(-60.0, -20.0)));
         }
         _ => {}
+    }
+}
+
+/// Skips each line after a beat, takes a fresh car to the shop for the
+/// delivery jobs, and sets the torch target alight.
+#[allow(clippy::too_many_arguments)]
+fn demo_story(
+    time: Res<Time>,
+    mut last: Local<f32>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    city: Res<crate::city::City>,
+    (dialogue, story): (Res<crate::story::Dialogue>, Res<crate::story::Story>),
+    mut heat: ResMut<crate::crime::Heat>,
+    player: Single<(&Player, &mut WorldPos)>,
+    mut cars: Query<(&mut Car, Has<crate::story::TorchTarget>), Without<Player>>,
+) {
+    let now = time.elapsed_secs();
+    keys.release(KeyCode::Space);
+    keys.release(KeyCode::KeyE);
+    if now - *last < 0.6 || now < 0.5 {
+        return;
+    }
+    *last = now;
+    if let Some(line) = dialogue.line() {
+        info!("story: debt {} job {:?}: {line}", story.debt, story.job());
+        keys.press(KeyCode::Space);
+        return;
+    }
+    let (player, mut pos) = player.into_inner();
+    match (story.job(), player.driving) {
+        (crate::story::Job::Torch, _) => {
+            if let Some((mut car, _)) = cars.iter_mut().find(|(_, target)| *target) {
+                car.health = 0.0;
+            }
+        }
+        (_, None) => {
+            // Walk up to a clean civilian car and get in.
+            let car = cars.iter().filter(|(c, _)| c.kind == crate::vehicle::CarKind::Civilian && c.health >= 90.0).map(|(c, _)| c.state.pos).min_by(|a, b| a.distance(pos.0).total_cmp(&b.distance(pos.0)));
+            if let Some(at) = car {
+                pos.0 = at + Vec2::new(0.0, -12.0);
+                keys.press(KeyCode::KeyE);
+            }
+        }
+        (_, Some(entity)) => {
+            if let Ok((mut car, _)) = cars.get_mut(entity) {
+                car.state.pos = city.0.garage_drop;
+                car.state.vel = Vec2::ZERO;
+                // Stealing it raised the heat; pretend it was lost on the way.
+                heat.level = 0.0;
+            }
+        }
     }
 }
 
