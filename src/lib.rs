@@ -4,6 +4,7 @@ pub mod art;
 pub mod audio;
 pub mod camera;
 pub mod city;
+pub mod combat;
 pub mod crime;
 pub mod debug;
 pub mod game;

@@ -7,6 +7,7 @@ use crate::city::layout::{BLOCK, Dir, GRID, ROAD_HALF, lane_point};
 use crate::game::{GameRng, GameSet, dt};
 use crate::hud::Toast;
 use crate::projection::z;
+use crate::combat::police::{ARMED_HEAT, Deployed};
 use crate::jobs::Wallet;
 use crate::player::{ForceExit, Player};
 use crate::stacking::render::{DynamicStack, WorldPos};
@@ -143,9 +144,11 @@ fn dispatch_police(
     mut rng: ResMut<GameRng>,
     player: Single<&WorldPos, With<Player>>,
     police: Query<(Entity, &WorldPos), With<PoliceDriver>>,
+    deployed: Query<(), With<Deployed>>,
 ) {
     let player = player.0;
-    let mut count = 0;
+    // Cruisers whose crews are out on foot still count towards the response.
+    let mut count = deployed.iter().count();
     for (entity, pos) in &police {
         let far = pos.0.distance(player);
         if far > 900.0 || (heat.level <= 0.0 && far > 320.0) {
@@ -196,7 +199,10 @@ fn bust(
     let (player, pos) = player.into_inner();
     let speed = player.driving.and_then(|e| cars.get(e).ok()).map_or(0.0, |c| c.state.vel.length());
     let reach = if player.driving.is_some() { 34.0 } else { 26.0 };
-    let cornered = heat.level > 0.0 && speed < 30.0 && police.iter().any(|p| p.0.distance(pos.0) < reach);
+    // At armed heat on foot it's a shootout, not an arrest.
+    let arrest = player.driving.is_some() || heat.level < ARMED_HEAT;
+    let cornered =
+        arrest && heat.level > 0.0 && speed < 30.0 && police.iter().any(|p| p.0.distance(pos.0) < reach);
     timer.0 = if cornered { timer.0 + dt(&time) } else { (timer.0 - dt(&time) * 0.5).max(0.0) };
     if timer.0 < BUST_TIME {
         return;
@@ -209,9 +215,12 @@ fn bust(
     exits.write(ForceExit);
 }
 
+/// A police car, driving or parked with its crew out.
+type Cruiser = Or<(With<PoliceDriver>, With<Deployed>)>;
+
 fn flash_sirens(
     time: Res<Time>,
-    mut stacks: Query<(&mut DynamicStack, &Children), With<PoliceDriver>>,
+    mut stacks: Query<(&mut DynamicStack, &Children), Cruiser>,
     mut glows: Query<&mut Sprite, With<SirenGlow>>,
 ) {
     let frame = (time.elapsed_secs() * 5.0) as usize % 2;

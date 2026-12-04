@@ -16,7 +16,9 @@ use crate::projection;
 use crate::stacking::render::{DynamicStack, Heading, WorldPos, dynamic_stack};
 use crate::stacking::sheet::{SliceSheet, Voxel};
 use crate::vehicle::physics::{CIRCLE_RADIUS, CarInput, circle_vs_rect};
-use crate::vehicle::{Car, PlayerDriven, PoliceDriver, TrafficDriver};
+use crate::combat::Downed;
+use crate::combat::police::Deployed;
+use crate::vehicle::{Car, CarKind, PlayerDriven, PoliceDriver, TrafficDriver};
 
 const RADIUS: f32 = 3.0;
 const WALK: f32 = 42.0;
@@ -112,11 +114,12 @@ fn walk(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     walls: Res<Walls>,
+    downed: Res<Downed>,
     player: Single<(&Player, &mut WorldPos, &mut Heading, &mut Gait, &mut DynamicStack)>,
     cars: Query<&Car>,
 ) {
     let (player, mut pos, mut heading, mut gait, mut stack) = player.into_inner();
-    if player.driving.is_some() {
+    if player.driving.is_some() || downed.0.is_some() {
         return;
     }
     // WASD is screen-relative: W walks up the screen, whatever way the streets run.
@@ -166,6 +169,7 @@ fn ride_along(player: Single<(&mut Player, &mut WorldPos)>, cars: Query<&Car>) {
 fn enter_or_exit(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
+    downed: Res<Downed>,
     mut images: ResMut<Assets<Image>>,
     art: Res<PersonArt>,
     walls: Res<Walls>,
@@ -176,7 +180,7 @@ fn enter_or_exit(
     player: Single<(&mut Player, &mut WorldPos, &mut Visibility)>,
     mut cars: Query<(Entity, &mut Car, Has<TrafficDriver>, Has<PoliceDriver>)>,
 ) {
-    if !keys.just_pressed(KeyCode::KeyE) {
+    if !keys.just_pressed(KeyCode::KeyE) || downed.0.is_some() {
         return;
     }
     let (mut player, mut pos, mut visibility) = player.into_inner();
@@ -193,7 +197,9 @@ fn enter_or_exit(
 
     let nearest = cars
         .iter()
-        .map(|(e, car, traffic, police)| (e, car.state.pos.distance(pos.0), car.state, traffic, police))
+        .map(|(e, car, traffic, police)| {
+            (e, car.state.pos.distance(pos.0), car.state, traffic, police || car.kind == CarKind::Police)
+        })
         .filter(|c| c.1 < REACH)
         .min_by(|a, b| a.1.total_cmp(&b.1));
     let Some((entity, _, state, traffic, police)) = nearest else { return };
@@ -201,7 +207,7 @@ fn enter_or_exit(
     let mut car_commands = commands.entity(entity);
     car_commands.insert(PlayerDriven);
     if police {
-        car_commands.remove::<PoliceDriver>();
+        car_commands.remove::<(PoliceDriver, Deployed)>();
         offenses.write(Offense(2.0));
         toast.show("You stole a police cruiser!");
     } else if traffic {

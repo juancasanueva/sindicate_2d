@@ -5,6 +5,7 @@ use bevy::prelude::*;
 use crate::audio::SoundPlugin;
 use crate::camera::CameraPlugin;
 use crate::city::CityPlugin;
+use crate::combat::CombatPlugin;
 use crate::crime::CrimePlugin;
 use crate::debug::DebugPlugin;
 use crate::hud::HudPlugin;
@@ -62,6 +63,7 @@ impl Plugin for GamePlugin {
             ))
             .add_plugins((
                 StreetPlugin,
+                CombatPlugin,
                 SoundPlugin,
             ))
             .add_systems(Update, (redraw_dynamic_stacks, place_on_screen).in_set(GameSet::Present));

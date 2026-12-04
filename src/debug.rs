@@ -4,6 +4,7 @@
 //!   (so it works even when the window is hidden), saves it after
 //!   `SINDICATE_SHOT_AT` seconds (default 4) and quits.
 //! - `SINDICATE_DEMO=drive` gets into the nearest car and drives in a circle.
+//! - `SINDICATE_DEMO=shoot` fires at the nearest bystander until the police turn up.
 
 use bevy::camera::RenderTarget;
 use bevy::prelude::*;
@@ -26,6 +27,9 @@ impl Plugin for DebugPlugin {
             app.insert_resource(Capture { path, at, taken: None, target: Handle::default() })
                 .add_systems(PostStartup, render_offscreen)
                 .add_systems(Update, capture);
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("shoot") {
+            app.add_systems(Update, demo_shoot.before(GameSet::Input));
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("drive") {
             app.add_systems(Update, demo_drive.before(GameSet::Input));
@@ -92,5 +96,24 @@ fn demo_drive(
         if now > 1.5 {
             keys.press(KeyCode::KeyA);
         }
+    }
+}
+
+fn demo_shoot(
+    time: Res<Time>,
+    mut shots: MessageWriter<crate::combat::ShootAt>,
+    player: Single<&WorldPos, With<Player>>,
+    people: Query<&WorldPos, (With<crate::street::Pedestrian>, Without<Player>)>,
+    officers: Query<&WorldPos, (With<crate::combat::police::Officer>, Without<Player>)>,
+) {
+    if time.elapsed_secs() < 1.0 {
+        return;
+    }
+    let nearest = |q: &mut dyn Iterator<Item = &WorldPos>| {
+        q.map(|p| p.0).min_by(|a, b| a.distance(player.0).total_cmp(&b.distance(player.0)))
+    };
+    let target = nearest(&mut officers.iter()).or_else(|| nearest(&mut people.iter()));
+    if let Some(target) = target {
+        shots.write(crate::combat::ShootAt(target));
     }
 }
