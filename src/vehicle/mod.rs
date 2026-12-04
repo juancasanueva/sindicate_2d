@@ -1,4 +1,333 @@
-//! Cars.
+//! Cars: components, spawning, physics systems and traffic.
 
 pub mod ai;
 pub mod physics;
+
+use std::sync::Arc;
+
+use bevy::prelude::*;
+use bevy::sprite::Anchor;
+
+use self::ai::Route;
+use self::physics::{CarInput, CarSpec, CarState};
+use crate::art::models::{self, palette};
+use crate::art::textures;
+use crate::city::Walls;
+use crate::city::layout::{BLOCK, Dir, GRID, ROAD_HALF, lane_point, on_grid};
+use crate::game::{GameRng, GameSet, dt};
+use crate::player::Player;
+use crate::projection::SQUASH;
+use crate::stacking::render::{Heading, WorldPos, dynamic_stack};
+use crate::stacking::sheet::SliceSheet;
+
+pub struct VehiclePlugin;
+
+impl Plugin for VehiclePlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(CarArt::build())
+            .init_resource::<BeamImage>()
+            .add_message::<CarImpact>()
+            .add_systems(Update, (player_drive_input, traffic_ai).in_set(GameSet::Ai))
+            .add_systems(Update, (drive_cars, damage_cars).chain().in_set(GameSet::Physics))
+            .add_systems(Update, (maintain_traffic, update_headlights).in_set(GameSet::Rules));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarKind {
+    Civilian,
+    Police,
+}
+
+#[derive(Component)]
+pub struct Car {
+    pub state: CarState,
+    pub spec: CarSpec,
+    pub input: CarInput,
+    /// 0..100; at 0 the engine dies.
+    pub health: f32,
+    pub kind: CarKind,
+}
+
+/// The car the player drives.
+#[derive(Component)]
+pub struct PlayerDriven;
+
+#[derive(Component)]
+pub struct TrafficDriver {
+    pub route: Route,
+    blocked: f32,
+}
+
+#[derive(Component)]
+pub struct PoliceDriver;
+
+/// Headlight beam entities of a car (children of the car).
+#[derive(Component)]
+pub struct Headlights {
+    pivot: Entity,
+    beam: Entity,
+}
+
+#[derive(Message, Clone, Copy, Debug)]
+pub struct CarImpact {
+    pub car: Entity,
+    pub other: Option<Entity>,
+    pub speed: f32,
+}
+
+#[derive(Resource)]
+pub struct CarArt {
+    pub civilian: Vec<Arc<SliceSheet>>,
+    /// Two frames with the siren colors swapped.
+    pub police: Vec<Arc<SliceSheet>>,
+}
+
+impl CarArt {
+    fn build() -> Self {
+        let civilian = palette::CAR_PAINT.iter().map(|&paint| Arc::new(models::car(paint, false).to_slice_sheet())).collect();
+        let black = palette::CAR_PAINT[4];
+        let lit = models::car(black, true);
+        let mut swapped = lit.clone();
+        for z in 0..swapped.h {
+            for y in 0..swapped.d {
+                for x in 0..swapped.w {
+                    let v = lit.get(x, y, z);
+                    let flipped = match v {
+                        Some(p) if p == palette::SIREN_RED => Some(palette::SIREN_BLUE),
+                        Some(p) if p == palette::SIREN_BLUE => Some(palette::SIREN_RED),
+                        other => other,
+                    };
+                    swapped.set(x as i32, y as i32, z as i32, flipped);
+                }
+            }
+        }
+        Self {
+            civilian,
+            police: vec![Arc::new(lit.to_slice_sheet()), Arc::new(swapped.to_slice_sheet())],
+        }
+    }
+}
+
+/// The headlight beam texture shared by every car.
+#[derive(Resource)]
+pub struct BeamImage(pub Handle<Image>);
+
+impl FromWorld for BeamImage {
+    fn from_world(world: &mut World) -> Self {
+        let mut images = world.resource_mut::<Assets<Image>>();
+        Self(images.add(textures::headlight_cone(46, 0.32).to_image()))
+    }
+}
+
+/// Spawns a car with its headlights. `paint` picks the civilian color.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_car(
+    commands: &mut Commands,
+    images: &mut Assets<Image>,
+    art: &CarArt,
+    beam: &Handle<Image>,
+    kind: CarKind,
+    paint: usize,
+    pos: Vec2,
+    heading: f32,
+) -> Entity {
+    let (frames, spec) = match kind {
+        CarKind::Civilian => (vec![art.civilian[paint % art.civilian.len()].clone()], CarSpec::CIVILIAN),
+        CarKind::Police => (art.police.clone(), CarSpec::POLICE),
+    };
+    let car = commands
+        .spawn((
+            dynamic_stack(images, frames, pos, heading),
+            Car { state: CarState::new(pos, heading), spec, input: CarInput::default(), health: 100.0, kind },
+        ))
+        .id();
+    let beam = commands
+        .spawn((
+            Sprite::from_image(beam.clone()),
+            Anchor(Vec2::new(-0.5, 0.0)),
+            Transform::default(),
+        ))
+        .id();
+    // The pivot squashes the turned beam, like the stacks; children inherit the car's place.
+    let pivot = commands
+        .spawn((
+            Transform { translation: Vec3::new(0.0, 0.0, -7.6), scale: Vec3::new(1.0, SQUASH, 1.0), ..default() },
+            Visibility::Hidden,
+            ChildOf(car),
+        ))
+        .add_child(beam)
+        .id();
+    commands.entity(car).insert(Headlights { pivot, beam });
+    car
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_civilian(
+    commands: &mut Commands,
+    images: &mut Assets<Image>,
+    art: &CarArt,
+    beam: &BeamImage,
+    rng: &mut crate::util::rng::Rng,
+    pos: Vec2,
+    heading: f32,
+) -> Entity {
+    let paint = rng.range_i32(0, art.civilian.len() as i32 - 1) as usize;
+    spawn_car(commands, images, art, &beam.0, CarKind::Civilian, paint, pos, heading)
+}
+
+fn player_drive_input(keys: Res<ButtonInput<KeyCode>>, mut cars: Query<&mut Car, With<PlayerDriven>>) {
+    for mut car in &mut cars {
+        let axis = |pos: KeyCode, neg: KeyCode| f32::from(keys.pressed(pos) as u8) - f32::from(keys.pressed(neg) as u8);
+        car.input = CarInput {
+            throttle: axis(KeyCode::KeyW, KeyCode::KeyS),
+            steer: axis(KeyCode::KeyA, KeyCode::KeyD),
+            handbrake: keys.pressed(KeyCode::Space),
+        };
+    }
+}
+
+/// Things traffic stops for.
+type Obstacle = Or<(With<Car>, With<Player>)>;
+/// Who, if anyone, is driving a car.
+type Driven = (Has<PlayerDriven>, Has<TrafficDriver>, Has<PoliceDriver>);
+
+fn traffic_ai(
+    time: Res<Time>,
+    mut rng: ResMut<GameRng>,
+    mut drivers: Query<(Entity, &mut Car, &mut TrafficDriver)>,
+    others: Query<(Entity, &WorldPos), Obstacle>,
+) {
+    let dt = dt(&time);
+    for (entity, mut car, mut driver) in &mut drivers {
+        driver.route.update(car.state.pos, &mut rng.0);
+        let mut input = ai::seek(&car.state, driver.route.target(), 85.0);
+
+        let fwd = car.state.forward();
+        let blocked = others.iter().any(|(other, pos)| {
+            if other == entity {
+                return false;
+            }
+            let rel = pos.0 - car.state.pos;
+            let ahead = rel.dot(fwd);
+            ahead > 0.0 && ahead < 32.0 && rel.dot(fwd.perp()).abs() < 9.0
+        });
+        if blocked {
+            driver.blocked += dt;
+        } else {
+            driver.blocked = 0.0;
+        }
+        // Wait behind obstacles, but give up after a while to avoid gridlock.
+        if blocked && driver.blocked < 3.0 {
+            input.throttle = if car.state.forward_speed() > 2.0 { -1.0 } else { 0.0 };
+        }
+        car.input = input;
+    }
+}
+
+fn drive_cars(
+    time: Res<Time>,
+    walls: Res<Walls>,
+    mut cars: Query<(Entity, &mut Car, &mut WorldPos, &mut Heading)>,
+    mut impacts: MessageWriter<CarImpact>,
+) {
+    let dt = dt(&time);
+    for (entity, mut car, _, _) in &mut cars {
+        let input = if car.health > 0.0 { car.input } else { CarInput { throttle: 0.0, ..car.input } };
+        let mut state = physics::step(car.state, input, &car.spec, dt);
+        let impact = physics::collide_with_walls(&mut state, &walls.0);
+        car.state = state;
+        if impact > 30.0 {
+            impacts.write(CarImpact { car: entity, other: None, speed: impact });
+        }
+    }
+
+    let mut pairs = cars.iter_combinations_mut();
+    while let Some([(ea, mut a, _, _), (eb, mut b, _, _)]) = pairs.fetch_next() {
+        if a.state.pos.distance_squared(b.state.pos) > 40.0 * 40.0 {
+            continue;
+        }
+        let (mut sa, mut sb) = (a.state, b.state);
+        let impact = physics::collide_cars(&mut sa, &mut sb);
+        a.state = sa;
+        b.state = sb;
+        if impact > 30.0 {
+            impacts.write(CarImpact { car: ea, other: Some(eb), speed: impact });
+            impacts.write(CarImpact { car: eb, other: Some(ea), speed: impact });
+        }
+    }
+
+    for (_, car, mut pos, mut heading) in &mut cars {
+        pos.0 = car.state.pos;
+        heading.0 = car.state.heading;
+    }
+}
+
+fn damage_cars(mut impacts: MessageReader<CarImpact>, mut cars: Query<&mut Car>) {
+    for impact in impacts.read() {
+        if let Ok(mut car) = cars.get_mut(impact.car) {
+            car.health = (car.health - (impact.speed - 40.0).max(0.0) * 0.15).max(0.0);
+        }
+    }
+}
+
+const TRAFFIC_TARGET: usize = 18;
+
+#[allow(clippy::too_many_arguments)]
+fn maintain_traffic(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    art: Res<CarArt>,
+    beam: Res<BeamImage>,
+    mut rng: ResMut<GameRng>,
+    player: Single<&WorldPos, With<Player>>,
+    traffic: Query<(Entity, &WorldPos), With<TrafficDriver>>,
+    all_cars: Query<&WorldPos, With<Car>>,
+) {
+    let player = player.0;
+    let mut count = 0;
+    for (entity, pos) in &traffic {
+        if pos.0.distance(player) > 700.0 {
+            commands.entity(entity).despawn();
+        } else {
+            count += 1;
+        }
+    }
+    // A few per frame at most, placed off-screen on a lane mid-block.
+    for _ in 0..TRAFFIC_TARGET.saturating_sub(count).min(2) {
+        let rng = &mut rng.0;
+        let dir = *rng.pick(&Dir::ALL);
+        let road = rng.range_i32(0, GRID);
+        let block = rng.range_i32(0, GRID - 1) as f32;
+        let along = block * BLOCK + rng.range_f32(ROAD_HALF + 20.0, BLOCK - ROAD_HALF - 20.0);
+        let pos = lane_point(dir, road, along);
+        let dist = pos.distance(player);
+        if !(300.0..600.0).contains(&dist) || all_cars.iter().any(|p| p.0.distance(pos) < 50.0) {
+            continue;
+        }
+        let route = Route::new(dir, road, pos);
+        if !on_grid(route.crossing) {
+            continue;
+        }
+        let heading = dir.vec().to_angle();
+        let car = spawn_civilian(&mut commands, &mut images, &art, &beam, rng, pos, heading);
+        commands.entity(car).insert(TrafficDriver { route, blocked: 0.0 });
+    }
+}
+
+fn update_headlights(
+    cars: Query<(&Car, &Headlights, Driven)>,
+    mut pivots: Query<&mut Visibility>,
+    mut beams: Query<&mut Transform>,
+) {
+    for (car, lights, (player, traffic, police)) in &cars {
+        let on = (player || traffic || police) && car.health > 0.0;
+        if let Ok(mut visibility) = pivots.get_mut(lights.pivot) {
+            *visibility = if on { Visibility::Inherited } else { Visibility::Hidden };
+        }
+        if let Ok(mut transform) = beams.get_mut(lights.beam) {
+            transform.rotation = Quat::from_rotation_z(car.state.heading);
+            transform.translation = (car.state.forward() * 10.0).extend(0.0);
+        }
+    }
+}

@@ -2,4 +2,5 @@
 //! lifted layers.
 
 pub mod raster;
+pub mod render;
 pub mod sheet;

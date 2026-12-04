@@ -1,0 +1,149 @@
+//! Bevy side of sprite stacking: stacks become `Image`s drawn by ordinary
+//! sprites, so they share the engine's renderer, camera and sorting.
+
+use std::sync::Arc;
+
+use bevy::asset::RenderAssetUsages;
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::sprite::Anchor;
+
+use super::raster::{Fit, StackImage, StackParams, rasterize_fit};
+use super::sheet::SliceSheet;
+use crate::art::models::palette::OUTLINE;
+use crate::projection::{self, SQUASH};
+
+/// Screen pixels between slices.
+pub const SPACING: f32 = 1.0;
+/// Turning stacks are redrawn when their turn moves by this many degrees.
+const TURN_STEP_DEG: f32 = 2.0;
+
+/// Where an object touches the ground, in world units.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct WorldPos(pub Vec2);
+
+/// World heading in radians, 0 = +x. Turning stacks follow it.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Heading(pub f32);
+
+/// Draw order: sorted by ground point, or a fixed layer.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub enum Depth {
+    #[default]
+    Sorted,
+    Fixed(f32),
+}
+
+/// A stack redrawn at runtime when its heading or frame changes.
+#[derive(Component)]
+pub struct DynamicStack {
+    frames: Vec<Arc<SliceSheet>>,
+    pub frame: usize,
+    image: Handle<Image>,
+    drawn: (i32, usize),
+}
+
+pub fn stack_params(heading: f32) -> StackParams {
+    StackParams::new(projection::screen_turn(heading), SQUASH, SPACING)
+}
+
+fn turn_key(heading: f32) -> i32 {
+    let degrees = projection::screen_turn(heading).to_degrees().rem_euclid(360.0);
+    (degrees / TURN_STEP_DEG).round() as i32 % (360.0 / TURN_STEP_DEG) as i32
+}
+
+fn key_heading(key: i32) -> f32 {
+    // Inverse of screen_turn for the quantized turn.
+    let turn = (key as f32 * TURN_STEP_DEG).to_radians();
+    -turn - std::f32::consts::FRAC_PI_2
+}
+
+/// Uploads a rasterized stack and returns the anchor that puts its ground
+/// point on the entity's translation.
+pub fn upload(images: &mut Assets<Image>, stack: &StackImage) -> (Handle<Image>, Anchor) {
+    let image = Image::new(
+        Extent3d { width: stack.width as u32, height: stack.height as u32, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        stack.to_rgba_bytes(),
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    );
+    let anchor = Anchor(Vec2::new(
+        stack.origin.0 as f32 / stack.width as f32 - 0.5,
+        0.5 - stack.origin.1 as f32 / stack.height as f32,
+    ));
+    (images.add(image), anchor)
+}
+
+/// Bakes a stack that never turns into a plain sprite.
+pub fn static_stack(images: &mut Assets<Image>, sheet: &SliceSheet, heading: f32, pos: Vec2) -> impl Bundle + use<> {
+    let stack = rasterize_fit(sheet, stack_params(heading), Some(OUTLINE), Fit::Tight);
+    let (image, anchor) = upload(images, &stack);
+    (WorldPos(pos), Depth::Sorted, Sprite::from_image(image), anchor, Transform::default())
+}
+
+/// A stack that turns with its `Heading`; `frames` are alternative sheets
+/// (for example flashing sirens) that share one size.
+pub fn dynamic_stack(
+    images: &mut Assets<Image>,
+    frames: Vec<Arc<SliceSheet>>,
+    pos: Vec2,
+    heading: f32,
+) -> impl Bundle + use<> {
+    let key = turn_key(heading);
+    let stack = rasterize_fit(&frames[0], stack_params(key_heading(key)), Some(OUTLINE), Fit::AnyTurn);
+    let (image, anchor) = upload(images, &stack);
+    (
+        WorldPos(pos),
+        Heading(heading),
+        Depth::Sorted,
+        Sprite::from_image(image.clone()),
+        anchor,
+        Transform::default(),
+        DynamicStack { frames, frame: 0, image, drawn: (key, 0) },
+    )
+}
+
+pub fn redraw_dynamic_stacks(mut images: ResMut<Assets<Image>>, mut stacks: Query<(&Heading, &mut DynamicStack)>) {
+    for (heading, mut stack) in &mut stacks {
+        let key = turn_key(heading.0);
+        let frame = stack.frame.min(stack.frames.len() - 1);
+        if stack.drawn == (key, frame) {
+            continue;
+        }
+        let drawn = rasterize_fit(&stack.frames[frame], stack_params(key_heading(key)), Some(OUTLINE), Fit::AnyTurn);
+        if let Some(mut image) = images.get_mut(&stack.image) {
+            image.data = Some(drawn.to_rgba_bytes());
+        }
+        stack.drawn = (key, frame);
+    }
+}
+
+/// Puts every world object on whole screen pixels and sorts it by its ground point.
+pub fn place_on_screen(mut objects: Query<(&WorldPos, &Depth, &mut Transform)>) {
+    for (pos, depth, mut transform) in &mut objects {
+        let screen = projection::to_screen(pos.0);
+        let z = match depth {
+            Depth::Sorted => projection::depth(pos.0.y),
+            Depth::Fixed(z) => *z,
+        };
+        transform.translation = screen.extend(z);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantized_heading_round_trips() {
+        for key in [0, 1, 45, 90, 179] {
+            assert_eq!(turn_key(key_heading(key)), key);
+        }
+    }
+
+    #[test]
+    fn small_heading_changes_do_not_force_a_redraw() {
+        assert_eq!(turn_key(0.3), turn_key(0.3 + 0.2f32.to_radians()));
+    }
+}

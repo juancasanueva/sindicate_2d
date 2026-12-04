@@ -1,0 +1,96 @@
+//! Headless-friendly checks: scripted input and an automatic screenshot.
+//!
+//! - `SINDICATE_SCREENSHOT=path.png` renders the game into an offscreen image
+//!   (so it works even when the window is hidden), saves it after
+//!   `SINDICATE_SHOT_AT` seconds (default 4) and quits.
+//! - `SINDICATE_DEMO=drive` gets into the nearest car and drives in a circle.
+
+use bevy::camera::RenderTarget;
+use bevy::prelude::*;
+use bevy::render::render_resource::TextureFormat;
+use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+
+use crate::camera::MainCamera;
+
+use crate::game::GameSet;
+use crate::player::Player;
+use crate::stacking::render::WorldPos;
+use crate::vehicle::Car;
+
+pub struct DebugPlugin;
+
+impl Plugin for DebugPlugin {
+    fn build(&self, app: &mut App) {
+        if let Ok(path) = std::env::var("SINDICATE_SCREENSHOT") {
+            let at = std::env::var("SINDICATE_SHOT_AT").ok().and_then(|s| s.parse().ok()).unwrap_or(4.0);
+            app.insert_resource(Capture { path, at, taken: None, target: Handle::default() })
+                .add_systems(PostStartup, render_offscreen)
+                .add_systems(Update, capture);
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("drive") {
+            app.add_systems(Update, demo_drive.before(GameSet::Input));
+        }
+    }
+}
+
+#[derive(Resource)]
+struct Capture {
+    path: String,
+    at: f32,
+    taken: Option<f32>,
+    target: Handle<Image>,
+}
+
+fn render_offscreen(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    mut capture: ResMut<Capture>,
+    window: Single<&Window>,
+    camera: Single<Entity, With<MainCamera>>,
+) {
+    let size = window.resolution.physical_size();
+    let target = Image::new_target_texture(size.x, size.y, TextureFormat::Bgra8UnormSrgb, None);
+    capture.target = images.add(target);
+    commands.entity(*camera).insert(RenderTarget::Image(capture.target.clone().into()));
+}
+
+fn capture(mut commands: Commands, time: Res<Time>, mut capture: ResMut<Capture>, mut exit: MessageWriter<AppExit>) {
+    let now = time.elapsed_secs();
+    match capture.taken {
+        None if now >= capture.at => {
+            commands.spawn(Screenshot::image(capture.target.clone())).observe(save_to_disk(capture.path.clone()));
+            capture.taken = Some(now);
+        }
+        Some(taken) if now > taken + 1.0 => {
+            exit.write(AppExit::Success);
+        }
+        _ => {}
+    }
+}
+
+fn demo_drive(
+    time: Res<Time>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut entered: Local<bool>,
+    player: Single<&mut WorldPos, With<Player>>,
+    cars: Query<&WorldPos, (With<Car>, Without<Player>)>,
+) {
+    let now = time.elapsed_secs();
+    if !*entered && now > 0.5 {
+        // Walk up to the nearest car first.
+        let mut pos = player.into_inner();
+        if let Some(car) = cars.iter().min_by(|a, b| a.0.distance(pos.0).total_cmp(&b.0.distance(pos.0))) {
+            pos.0 = car.0 + Vec2::new(0.0, -12.0);
+        }
+        keys.press(KeyCode::KeyE);
+        *entered = true;
+        return;
+    }
+    keys.release(KeyCode::KeyE);
+    if *entered {
+        keys.press(KeyCode::KeyW);
+        if now > 1.5 {
+            keys.press(KeyCode::KeyA);
+        }
+    }
+}
