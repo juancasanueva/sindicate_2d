@@ -1,7 +1,7 @@
 //! The city plan: a grid of roads with blocks of buildings between them.
 //! Pure data, generated from a seed.
 
-use bevy::math::{Rect, Vec2};
+use bevy::math::{IVec2, Rect, Vec2};
 
 use crate::util::rng::Rng;
 
@@ -173,12 +173,21 @@ pub struct CityLayout {
 impl CityLayout {
     /// Every rectangle cars and people collide with.
     pub fn walls(&self) -> Vec<Rect> {
-        let mut walls: Vec<Rect> = self.buildings.iter().map(|b| b.rect).collect();
+        // One solid wall per block around all of its buildings: the alleys
+        // between them are too narrow for cars and nobody should walk them.
+        let mut blocks: Vec<(IVec2, Rect)> = Vec::new();
+        for rect in self.buildings.iter().map(|b| b.rect).chain([self.garage_rect]) {
+            let block = (rect.center() / BLOCK).floor().as_ivec2();
+            match blocks.iter_mut().find(|(b, _)| *b == block) {
+                Some((_, wall)) => *wall = wall.union(rect),
+                None => blocks.push((block, rect)),
+            }
+        }
+        let mut walls: Vec<Rect> = blocks.into_iter().map(|(_, wall)| wall).collect();
         let post = |p: Vec2, half: f32| Rect::from_center_half_size(p, Vec2::splat(half));
         walls.extend(self.lamps.iter().map(|l| post(l.pos, 1.5)));
         walls.extend(self.signals.iter().map(|s| post(s.pos, 1.5)));
         walls.extend(self.props.iter().map(|p| post(p.pos, if p.kind == PropKind::Palm { 2.0 } else { 1.5 })));
-        walls.push(self.garage_rect);
         walls.extend(self.bounds);
         walls
     }
@@ -416,6 +425,29 @@ mod tests {
     fn lamps_stand_on_sidewalks() {
         for lamp in CityLayout::generate(42).lamps {
             assert!(!on_road(lamp.pos), "lamp at {} is on a road", lamp.pos);
+        }
+    }
+
+    #[test]
+    fn alleys_between_buildings_are_walled_off() {
+        let city = CityLayout::generate(42);
+        let walls = city.walls();
+        let inside = |p: Vec2| walls.iter().any(|w| w.contains(p));
+        let mut alleys = 0;
+        for a in &city.buildings {
+            for b in &city.buildings {
+                // Two buildings of one block side by side: the strip between them.
+                let same_block = (a.rect.center() / BLOCK).floor() == (b.rect.center() / BLOCK).floor();
+                if same_block && a != b && a.rect.max.x <= b.rect.min.x && a.rect.min.y == b.rect.min.y {
+                    let mid = Vec2::new((a.rect.max.x + b.rect.min.x) / 2.0, a.rect.center().y);
+                    assert!(inside(mid), "alley at {mid} is open");
+                    alleys += 1;
+                }
+            }
+        }
+        assert!(alleys > 0, "the city should have alleys to check");
+        for p in city.parking.iter().map(|p| p.pos).chain([city.player_start, city.garage_drop]) {
+            assert!(!inside(p), "{p} is walled in");
         }
     }
 

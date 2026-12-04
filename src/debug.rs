@@ -4,7 +4,7 @@
 //!   (so it works even when the window is hidden), saves it after
 //!   `SINDICATE_SHOT_AT` seconds (default 4) and quits.
 //! - `SINDICATE_DEMO=drive` gets into the nearest car and drives in a circle.
-//! - `SINDICATE_DEMO=sort` stands people around one building: behind its back walls (hidden) and before its front walls.
+//! - `SINDICATE_DEMO=sort` stands people around one tall building: magenta ones behind it (must be hidden), uniformed ones in front.
 //! - `SINDICATE_DEMO=shoot` fires at the nearest bystander until the police turn up.
 
 use bevy::camera::RenderTarget;
@@ -129,24 +129,44 @@ fn demo_sort(
     buildings: Query<&crate::city::Building>,
     player: Single<&mut WorldPos, With<Player>>,
 ) {
-    // The building nearest the middle of the city, people on all four sides.
+    // The tallest building near the middle of the city.
     let middle = Vec2::splat(800.0);
-    let Some(rect) = buildings.iter().map(|b| b.rect).min_by(|a, b| a.center().distance(middle).total_cmp(&b.center().distance(middle))) else {
+    let Some(building) = buildings
+        .iter()
+        .filter(|b| b.rect.center().distance(middle) < 450.0)
+        .max_by(|a, b| a.screen_rect.height().total_cmp(&b.screen_rect.height()))
+    else {
         return;
     };
-    let c = rect.center();
-    let spots = [
+    let (rect, c) = (building.rect, building.rect.center());
+    // Magenta people stand where the building must hide them, uniformed ones
+    // where they must be drawn over it.
+    let behind = [
         Vec2::new(c.x, rect.max.y + 4.0),
-        Vec2::new(rect.max.x - 6.0, rect.max.y + 4.0),
+        Vec2::new(rect.max.x - 2.0, rect.max.y + 4.0),
         Vec2::new(rect.min.x - 4.0, c.y),
-        Vec2::new(rect.min.x - 4.0, rect.min.y + 6.0),
+        Vec2::new(rect.min.x - 4.0, rect.min.y + 2.0),
+        Vec2::new(rect.min.x - 4.0, rect.max.y + 4.0),
+    ];
+    let in_front = [
         Vec2::new(c.x, rect.min.y - 4.0),
         Vec2::new(rect.max.x + 4.0, c.y),
+        Vec2::new(rect.max.x + 4.0, rect.max.y + 4.0),
+        Vec2::new(rect.min.x - 4.0, rect.min.y - 4.0),
+        Vec2::new(rect.max.x + 4.0, rect.min.y - 4.0),
     ];
-    for pos in spots {
-        commands.spawn(crate::stacking::render::dynamic_stack(&mut images, art.people[0].clone(), pos, 0.0));
+    let magenta = crate::art::models::Look {
+        shirt: crate::stacking::sheet::Voxel::glow(255, 0, 255),
+        ..crate::art::models::Look::police()
+    };
+    let hidden = crate::player::person_frames(magenta);
+    for pos in behind {
+        commands.spawn(crate::stacking::render::dynamic_stack(&mut images, hidden.clone(), pos, 0.0));
     }
-    // The camera follows the player: park them south of the building.
-    player.into_inner().0 = Vec2::new(c.x, rect.min.y - 30.0);
+    for pos in in_front {
+        commands.spawn(crate::stacking::render::dynamic_stack(&mut images, art.police.clone(), pos, 0.0));
+    }
+    // The camera follows the player: park them well south of the building.
+    player.into_inner().0 = Vec2::new(c.x - 60.0, rect.min.y - 60.0);
 }
 

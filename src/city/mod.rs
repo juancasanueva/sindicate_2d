@@ -35,29 +35,32 @@ pub struct Walls(pub Vec<Rect>);
 #[derive(Component)]
 pub struct Building {
     pub rect: Rect,
-    screen_rect: Rect,
+    pub screen_rect: Rect,
     depth: f32,
 }
 
-/// Where a ground point lies relative to a building, as the camera sees it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Side {
-    /// Past a back wall (north or west): hidden by the building.
-    Behind,
-    /// Past a front wall (south or east): drawn over it.
-    InFront,
+/// True if `p` is in front of the footprint as the camera sees it: past its
+/// south wall or its east wall. Anything else (north, west, inside, and both
+/// side corners) is behind. A line of sight from the camera runs south-east
+/// from a point, so it can only meet the building if the point is behind.
+pub fn in_front_of(footprint: Rect, p: Vec2) -> bool {
+    p.y < footprint.min.y || p.x > footprint.max.x
 }
 
-/// Which side of the footprint `p` is on; `None` inside or at the two side
-/// corners, where the single-point depth already agrees with the walls.
-pub fn side_of(footprint: Rect, p: Vec2) -> Option<Side> {
-    let behind = p.y > footprint.max.y || p.x < footprint.min.x;
-    let front = p.y < footprint.min.y || p.x > footprint.max.x;
-    match (behind, front) {
-        (true, false) => Some(Side::Behind),
-        (false, true) => Some(Side::InFront),
-        _ => None,
-    }
+/// Screen rectangle of a sprite of `size` whose anchor sits at `screen`.
+pub fn sprite_rect(screen: Vec2, size: Vec2, anchor: Vec2) -> Rect {
+    let min = screen - (anchor + Vec2::splat(0.5)) * size;
+    Rect::from_corners(min, min + size)
+}
+
+/// Draw depth for a sprite that must be over the buildings in `over` and
+/// under the ones in `under`: its own depth, moved into that window. If the
+/// window is empty (buildings drawn in a conflicting order), staying hidden wins.
+pub fn depth_between(natural: f32, over: impl Iterator<Item = f32>, under: impl Iterator<Item = f32>) -> f32 {
+    const GAP: f32 = 0.001;
+    let low = over.map(|d| d + GAP).fold(f32::NEG_INFINITY, f32::max);
+    let high = under.map(|d| d - GAP).fold(f32::INFINITY, f32::min);
+    natural.max(low).min(high)
 }
 
 pub struct CityPlugin;
@@ -170,41 +173,34 @@ fn run_signals(time: Res<Time>, mut clock: ResMut<SignalClock>, mut signals: Que
     }
 }
 
-/// One depth per sprite can't order things beside a big footprint, so sprites
-/// over a building are pushed behind or in front of it by the wall they are past.
+type SortedSprite<'a> = (&'a WorldPos, &'a Depth, &'a Sprite, Option<&'a Anchor>, &'a mut Transform);
+
+/// One depth per sprite can't order things beside a big footprint: every
+/// sprite overlapping a building on screen is drawn over it if it stands past
+/// a front wall, and under it otherwise.
 pub fn sort_around_buildings(
+    images: Res<Assets<Image>>,
     buildings: Query<&Building>,
-    mut things: Query<(&WorldPos, &Depth, &mut Transform), Without<Building>>,
+    mut things: Query<SortedSprite, Without<Building>>,
 ) {
-    for (pos, depth, mut transform) in &mut things {
+    for (pos, depth, sprite, anchor, mut transform) in &mut things {
         if !matches!(depth, Depth::Sorted) {
             continue;
         }
-        let screen = projection::to_screen(pos.0);
-        for building in &buildings {
-            if !building.screen_rect.contains(screen) {
-                continue;
-            }
-            let z = &mut transform.translation.z;
-            match side_of(building.rect, pos.0) {
-                Some(Side::Behind) => *z = z.min(building.depth - 0.01),
-                Some(Side::InFront) => *z = z.max(building.depth + 0.01),
-                None => {}
-            }
-        }
+        let Some(size) = images.get(&sprite.image).map(|image| image.size_f32()) else { continue };
+        let rect = sprite_rect(transform.translation.truncate(), size, anchor.map_or(Vec2::ZERO, |a| a.0));
+        let overlapping = || buildings.iter().filter(|b| !b.screen_rect.intersect(rect).is_empty());
+        let over = overlapping().filter(|b| in_front_of(b.rect, pos.0)).map(|b| b.depth);
+        let under = overlapping().filter(|b| !in_front_of(b.rect, pos.0)).map(|b| b.depth);
+        transform.translation.z = depth_between(transform.translation.z, over, under);
     }
 }
 
 fn fade_occluding_buildings(player: Single<&WorldPos, With<Player>>, mut buildings: Query<(&Building, &mut Sprite)>) {
-    let screen = projection::to_screen(player.0);
-    let behind = projection::depth(player.0);
+    // The middle of the player's body, a little above their feet.
+    let body = projection::to_screen(player.0) + Vec2::Y * 13.0;
     for (building, mut sprite) in &mut buildings {
-        let drawn_behind = match side_of(building.rect, player.0) {
-            Some(Side::Behind) => true,
-            Some(Side::InFront) => false,
-            None => behind < building.depth,
-        };
-        let hidden = drawn_behind && building.screen_rect.contains(screen);
+        let hidden = !in_front_of(building.rect, player.0) && building.screen_rect.contains(body);
         sprite.color = Color::srgba(1.0, 1.0, 1.0, if hidden { 0.35 } else { 1.0 });
     }
 }
@@ -214,12 +210,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn back_walls_hide_and_front_walls_show() {
+    fn only_points_past_a_front_wall_are_in_front() {
         let footprint = Rect::new(0.0, 0.0, 100.0, 80.0);
-        assert_eq!(side_of(footprint, Vec2::new(50.0, 90.0)), Some(Side::Behind), "north");
-        assert_eq!(side_of(footprint, Vec2::new(-6.0, 10.0)), Some(Side::Behind), "west, near the south-west corner");
-        assert_eq!(side_of(footprint, Vec2::new(50.0, -6.0)), Some(Side::InFront), "south");
-        assert_eq!(side_of(footprint, Vec2::new(106.0, 70.0)), Some(Side::InFront), "east, near the north-east corner");
-        assert_eq!(side_of(footprint, Vec2::new(-6.0, -6.0)), None, "south-west corner is ambiguous");
+        let front = |x, y| in_front_of(footprint, Vec2::new(x, y));
+        assert!(front(50.0, -4.0), "south");
+        assert!(front(104.0, 40.0), "east");
+        assert!(front(-4.0, -4.0), "south-west corner");
+        assert!(front(104.0, 84.0), "north-east corner");
+        assert!(front(104.0, -4.0), "south-east corner");
+        assert!(!front(50.0, 84.0), "north");
+        assert!(!front(-4.0, 40.0), "west");
+        assert!(!front(-4.0, 2.0), "west, next to the south-west corner");
+        assert!(!front(98.0, 84.0), "north, next to the north-east corner");
+        assert!(!front(-4.0, 84.0), "north-west corner");
+        assert!(!front(50.0, 40.0), "inside");
+    }
+
+    #[test]
+    fn sprite_rect_follows_the_anchor() {
+        let rect = sprite_rect(Vec2::new(100.0, 50.0), Vec2::new(20.0, 40.0), Vec2::new(0.0, -0.5));
+        assert_eq!((rect.min, rect.max), (Vec2::new(90.0, 50.0), Vec2::new(110.0, 90.0)));
+    }
+
+    #[test]
+    fn depth_lands_between_the_buildings_it_must_sit_between() {
+        let z = depth_between(31.5, [30.0].into_iter(), [31.0].into_iter());
+        assert!(z > 30.0 && z < 31.0);
+        assert_eq!(depth_between(30.5, std::iter::empty(), std::iter::empty()), 30.5);
+        // Conflicting order: stay hidden.
+        assert!(depth_between(31.5, [31.2].into_iter(), [31.0].into_iter()) < 31.0);
     }
 }

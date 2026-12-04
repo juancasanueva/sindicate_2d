@@ -30,7 +30,7 @@ The result is an ordinary Bevy `Image` on an ordinary `Sprite`, sorted by the po
 
 - Things that never turn (buildings, lamps, palms, street furniture) are baked once at startup, on all cores.
 - Cars, people and traffic signals are redrawn into a fixed-size buffer whenever their heading changes by 2 degrees or their frame changes (walk cycle, lying down, siren, signal light).
-- A single depth per sprite can't order things beside a big building, so sprites over a building are pushed behind it when they are past a back wall (north or west) and in front when past a front wall (south or east).
+- A single depth per sprite can't order things beside a big building. Every sprite whose screen box overlaps a building is drawn over it only if it stands past the building's south or east wall, and under it otherwise, side corners included. Alleys inside a block are walled off, so nobody stands between buildings.
 
 The camera is turned 45 degrees, so streets run diagonally. A world point is rotated by the camera yaw, scaled by `PPU = 2` (art has two voxels per world unit), and its vertical axis squashed: `screen = round(c.x, c.y * SQUASH)`. Physics, AI and collisions stay in world units. The camera uses integer zoom and nearest filtering, so everything stays pixel-crisp. Bloom picks up lamps, neon, headlights and muzzle flashes, and a light color grade lifts saturation.
 
