@@ -59,4 +59,5 @@ SINDICATE_DEMO=drive SINDICATE_SHOT_AT=6 SINDICATE_SCREENSHOT=shot.png cargo run
 SINDICATE_DEMO=shoot SINDICATE_SHOT_AT=14 SINDICATE_SCREENSHOT=shot.png cargo run  # gunfight with the police
 SINDICATE_DEMO=sort SINDICATE_SHOT_AT=2 SINDICATE_SCREENSHOT=shot.png cargo run    # people around one building, to check occlusion
 SINDICATE_ZCHECK=1 SINDICATE_DEMO=sortall SINDICATE_SORT_RUN=1 cargo run   # crowd everywhere; logs anyone drawn over a building that should hide them
+SINDICATE_WINDOW=1280x1010 cargo run                                     # open a window of that size
 ```

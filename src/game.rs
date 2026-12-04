@@ -11,7 +11,7 @@ use crate::debug::DebugPlugin;
 use crate::hud::HudPlugin;
 use crate::jobs::JobsPlugin;
 use crate::player::PlayerPlugin;
-use crate::stacking::render::{place_on_screen, redraw_dynamic_stacks};
+use crate::stacking::render::{place_on_screen, redraw_dynamic_stacks, resort_moved_sprites};
 use crate::street::StreetPlugin;
 use crate::util::rng::Rng;
 use crate::vehicle::VehiclePlugin;
@@ -68,7 +68,7 @@ impl Plugin for GamePlugin {
             ))
             .add_systems(
                 Update,
-                (redraw_dynamic_stacks, (place_on_screen, crate::city::sort_around_buildings).chain()).in_set(GameSet::Present),
+                (redraw_dynamic_stacks, (place_on_screen, crate::city::sort_around_buildings, resort_moved_sprites).chain()).in_set(GameSet::Present),
             );
     }
 }

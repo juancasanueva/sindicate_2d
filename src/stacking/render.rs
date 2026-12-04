@@ -169,9 +169,38 @@ pub fn place_on_screen(mut objects: Query<(&WorldPos, &Depth, &mut Transform)>) 
     }
 }
 
+/// Bevy 0.20 draws sprites as 2D meshes and only works out their draw
+/// order when the mesh or material changes, not when they move. Touching
+/// the mesh of every sprite whose depth changed makes it sort again.
+/// Runs after depths are set and before transforms propagate, so the global
+/// depth is still last frame's. Children (lights under cars) are skipped:
+/// their local depth never matches their global one.
+pub fn resort_moved_sprites(mut sprites: Query<(&Transform, &GlobalTransform, &mut Mesh2d), Without<ChildOf>>) {
+    for (transform, global, mut mesh) in &mut sprites {
+        if transform.translation.z != global.translation().z {
+            mesh.set_changed();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_sprites_whose_depth_changed_sort_again() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let sprite = |z: f32, drawn: f32| (Transform::from_xyz(0.0, 0.0, z), GlobalTransform::from_xyz(0.0, 0.0, drawn), Mesh2d::default());
+        let moved = world.spawn(sprite(30.4, 30.2)).id();
+        let still = world.spawn(sprite(30.2, 30.2)).id();
+        let tick = |world: &World, e: Entity| world.entity(e).get_ref::<Mesh2d>().unwrap().last_changed();
+        let before = (tick(&world, moved), tick(&world, still));
+        world.increment_change_tick();
+        world.run_system_once(resort_moved_sprites).unwrap();
+        assert_ne!(tick(&world, moved), before.0);
+        assert_eq!(tick(&world, still), before.1);
+    }
 
     #[test]
     fn quantized_heading_round_trips() {
