@@ -66,6 +66,7 @@ pub(super) fn deploy_officers(
                 dynamic_stack(&mut images, art.police.clone(), pos, (target.0 - pos).to_angle()),
                 Gait::default(),
                 Officer { hp: 60.0, cooldown: rng.0.range_f32(0.6, 1.4) },
+                super::weapons::Cop,
             ));
         }
     }

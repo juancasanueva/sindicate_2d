@@ -9,6 +9,7 @@
 //! - `SINDICATE_ZCHECK=1` logs every sprite drawn over a building that should hide it.
 //! - `SINDICATE_DEMO=shoot` fires at the nearest bystander until the police turn up.
 //! - `SINDICATE_DEMO=wreck` damages the parked cars nearby: dents, smoke, and one that burns and blows up.
+//! - `SINDICATE_DEMO=gear` drops a downed officer's gear by the player, picks it up, switches weapon and fires.
 //! - `SINDICATE_DEMO=boxin` sits in a car with heat up and waits for the police to box it in.
 
 use bevy::camera::RenderTarget;
@@ -47,6 +48,9 @@ impl Plugin for DebugPlugin {
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("wreck") {
             app.add_systems(Update, demo_wreck.before(GameSet::Physics));
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("gear") {
+            app.add_systems(Update, demo_gear.before(GameSet::Input));
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("boxin") {
             app.add_systems(Update, demo_box_in.before(GameSet::Input));
@@ -144,6 +148,44 @@ fn demo_wreck(
         for toward in [forward, Vec2::new(forward.y, -forward.x)] {
             impacts.write(crate::vehicle::CarImpact { car: entity, other: None, speed: 140.0, toward });
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn demo_gear(
+    mut commands: Commands,
+    time: Res<Time>,
+    art: Res<crate::combat::weapons::PickupArt>,
+    mut step: Local<u32>,
+    mut rng: ResMut<crate::game::GameRng>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut shots: MessageWriter<crate::combat::ShootAt>,
+    player: Single<&mut WorldPos, With<Player>>,
+    pickups: Query<&WorldPos, (With<crate::combat::weapons::Pickup>, Without<Player>)>,
+) {
+    let now = time.elapsed_secs();
+    let mut pos = player.into_inner();
+    keys.release(KeyCode::KeyQ);
+    match *step {
+        0 if now > 0.5 => {
+            let cop = commands.spawn((WorldPos(pos.0 + Vec2::new(18.0, 0.0)), crate::combat::weapons::Cop)).id();
+            crate::combat::knock_down(&mut commands, cop, Vec2::ZERO, &mut rng.0);
+            // Drops are random: always leave a vest too, so armour shows.
+            crate::combat::weapons::spawn_pickup(&mut commands, &art, crate::combat::weapons::Pickup::Vest(50.0), pos.0 + Vec2::new(10.0, 8.0));
+            *step = 1;
+        }
+        1 if now > 2.5 => match pickups.iter().next() {
+            Some(pickup) => pos.0 = pickup.0,
+            None => *step = 2,
+        },
+        2 if now > 3.0 => {
+            keys.press(KeyCode::KeyQ);
+            *step = 3;
+        }
+        3 if now > 3.4 => {
+            shots.write(crate::combat::ShootAt(pos.0 + Vec2::new(-60.0, -20.0)));
+        }
+        _ => {}
     }
 }
 

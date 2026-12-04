@@ -329,6 +329,32 @@ pub fn news_box() -> VoxelModel {
     m
 }
 
+/// A gun lying on the street, `length` voxels long, with a glowing `accent`
+/// stripe so it can be spotted at night.
+pub fn gun(length: usize, accent: Voxel) -> VoxelModel {
+    const STEEL: Voxel = Voxel::solid(46, 48, 58);
+    const GRIP: Voxel = Voxel::solid(70, 52, 40);
+    let l = length as i32;
+    let mut m = VoxelModel::new(5, length, 3);
+    m.fill(1, 3, 0, l - 1, 0, 1, STEEL);
+    m.fill(0, 4, 0, 3, 0, 1, GRIP);
+    m.fill(2, 2, 4, l - 2, 2, 2, accent);
+    m
+}
+
+/// A body-armour vest lying flat, with light straps and a reflective strip.
+pub fn vest() -> VoxelModel {
+    const CLOTH: Voxel = Voxel::solid(36, 44, 74);
+    const STRAP: Voxel = Voxel::solid(150, 152, 164);
+    let mut m = VoxelModel::new(12, 12, 4);
+    m.fill(0, 11, 0, 11, 0, 2, CLOTH);
+    m.fill(4, 7, 9, 11, 0, 2, CLOTH);
+    m.fill(0, 11, 3, 3, 3, 3, STRAP);
+    m.fill(0, 11, 8, 8, 3, 3, STRAP);
+    m.fill(2, 9, 5, 6, 3, 3, Voxel::glow(255, 200, 90));
+    m
+}
+
 /// A box building with lit windows on every wall, a roof parapet, rooftop
 /// clutter, and on the street side (+y) sometimes a neon strip.
 pub fn building(w: usize, d: usize, floors: usize, rng: &mut Rng) -> VoxelModel {

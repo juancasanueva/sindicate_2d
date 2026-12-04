@@ -62,4 +62,5 @@ SINDICATE_ZCHECK=1 SINDICATE_DEMO=sortall SINDICATE_SORT_RUN=1 cargo run   # cro
 SINDICATE_WINDOW=1280x1010 cargo run                                     # open a window of that size
 SINDICATE_DEMO=wreck SINDICATE_SHOT_AT=4.6 SINDICATE_SCREENSHOT=shot.png cargo run   # dents, smoke, a car burning and blowing up
 SINDICATE_DEMO=boxin cargo run                                           # sit in a car while wanted; the police box you in
+SINDICATE_DEMO=gear SINDICATE_SHOT_AT=3.55 SINDICATE_SCREENSHOT=shot.png cargo run   # pick up a downed officer's gear, switch with Q, fire
 ```

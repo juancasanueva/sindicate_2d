@@ -2,12 +2,14 @@
 
 pub mod police;
 pub mod ray;
+pub mod weapons;
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 use self::police::Officer;
 use self::ray::Target;
+use self::weapons::{Arsenal, pellet_dirs};
 use crate::audio::{Sfx, Sound};
 use crate::camera::MainCamera;
 use crate::city::{City, Walls};
@@ -25,8 +27,6 @@ use crate::vehicle::damage::{Explosion, blast_falloff};
 use crate::vehicle::{Car, PlayerDriven};
 
 pub const PLAYER_HP: f32 = 100.0;
-const FIRE_INTERVAL: f32 = 0.28;
-const RANGE: f32 = 230.0;
 const PERSON_RADIUS: f32 = 4.0;
 /// Frame index of the lying pose in every person stack.
 const DOWN_FRAME: usize = 3;
@@ -40,8 +40,10 @@ impl Plugin for CombatPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<ShootAt>()
             .init_resource::<Downed>()
+            .init_resource::<weapons::PickupArt>()
             .add_systems(PostStartup, arm_player)
-            .add_systems(Update, aim_with_mouse.in_set(GameSet::Input))
+            .add_systems(Update, (aim_with_mouse, weapons::switch_weapon).in_set(GameSet::Input))
+            .add_systems(Update, (weapons::drop_gear, weapons::collect_pickups).in_set(GameSet::Rules).after(recover))
             .add_systems(Update, police::officers_act.in_set(GameSet::Ai))
             .add_systems(Update, (tumble, run_over).chain().in_set(GameSet::Physics))
             .add_systems(
@@ -58,17 +60,23 @@ impl Plugin for CombatPlugin {
 pub struct Health {
     pub hp: f32,
     pub max: f32,
+    /// Body armour, 0..=MAX_ARMOUR; it takes two thirds of every hit while it lasts.
+    pub armour: f32,
     /// Seconds since the last hit, for regeneration.
     pub since_hit: f32,
 }
 
+pub const MAX_ARMOUR: f32 = 100.0;
+
 impl Health {
     pub fn new(max: f32) -> Self {
-        Self { hp: max, max, since_hit: 0.0 }
+        Self { hp: max, max, armour: 0.0, since_hit: 0.0 }
     }
 
     pub fn hurt(&mut self, damage: f32) {
-        self.hp = (self.hp - damage).max(0.0);
+        let soaked = (damage * 2.0 / 3.0).min(self.armour);
+        self.armour -= soaked;
+        self.hp = (self.hp - (damage - soaked)).max(0.0);
         self.since_hit = 0.0;
     }
 }
@@ -100,7 +108,7 @@ struct Tracer {
 type PersonFilter = (Or<(With<Pedestrian>, With<Fleeing>, With<Officer>)>, Without<Knocked>, Without<Player>);
 
 fn arm_player(mut commands: Commands, player: Single<Entity, With<Player>>) {
-    commands.entity(*player).insert(Health::new(PLAYER_HP));
+    commands.entity(*player).insert((Health::new(PLAYER_HP), Arsenal::starting()));
 }
 
 fn aim_with_mouse(
@@ -154,10 +162,10 @@ fn player_fire(
     time: Res<Time>,
     mut cooldown: Local<f32>,
     mut requests: MessageReader<ShootAt>,
-    downed: Res<Downed>,
+    (downed, mut toast): (Res<Downed>, ResMut<Toast>),
     walls: Res<Walls>,
     mut rng: ResMut<GameRng>,
-    player: Single<(&Player, &WorldPos, &mut Heading)>,
+    player: Single<(&Player, &WorldPos, &mut Heading, &mut Arsenal)>,
     people: Query<(Entity, &WorldPos, Has<Officer>), PersonFilter>,
     mut officers: Query<&mut Officer>,
     mut cars: Query<(Entity, &mut Car), Without<PlayerDriven>>,
@@ -165,12 +173,18 @@ fn player_fire(
 ) {
     *cooldown -= dt(&time);
     let Some(ShootAt(aim)) = requests.read().last().copied() else { return };
-    let (player, pos, mut heading) = player.into_inner();
+    let (player, pos, mut heading, mut arsenal) = player.into_inner();
     if player.driving.is_some() || downed.0.is_some() || *cooldown > 0.0 {
         return;
     }
     let Some(dir) = (aim - pos.0).try_normalize() else { return };
-    *cooldown = FIRE_INTERVAL;
+    let Some(weapon) = arsenal.take_shot() else {
+        *cooldown = 0.5;
+        toast.show_once("Out of ammo. Q to switch.");
+        return;
+    };
+    let spec = weapon.spec();
+    *cooldown = spec.interval;
     heading.0 = dir.to_angle();
     let origin = pos.0 + dir * 4.0;
 
@@ -186,33 +200,41 @@ fn player_fire(
     for (e, car) in &cars {
         targets.extend(car.state.circles().into_iter().map(|c| Target { id: Hit::Car(e), center: c, radius: CIRCLE_RADIUS }));
     }
-    let (distance, hit) = ray::cast(origin, dir, RANGE, &walls.0, &targets);
     let (offenses, panic, sfx) = &mut writers;
-    match hit {
-        Some(Hit::Person(entity, true)) => {
-            if let Ok(mut officer) = officers.get_mut(entity) {
-                officer.hp -= 34.0;
-                if officer.hp <= 0.0 {
-                    knock_down(&mut commands, entity, dir * 90.0, &mut rng.0);
+    let mut knocked = Vec::new();
+    for pellet in pellet_dirs(dir, &spec, &mut rng.0) {
+        let (distance, hit) = ray::cast(origin, pellet, spec.range, &walls.0, &targets);
+        let shove = pellet * (60.0 + spec.damage * 1.5);
+        match hit {
+            Some(Hit::Person(entity, true)) => {
+                if let Ok(mut officer) = officers.get_mut(entity) {
+                    officer.hp -= spec.damage;
+                    if officer.hp <= 0.0 && !knocked.contains(&entity) {
+                        knock_down(&mut commands, entity, shove, &mut rng.0);
+                        knocked.push(entity);
+                    }
+                }
+                offenses.write(Offense(1.5 / spec.pellets as f32));
+            }
+            Some(Hit::Person(entity, false)) => {
+                if !knocked.contains(&entity) {
+                    knock_down(&mut commands, entity, shove, &mut rng.0);
+                    knocked.push(entity);
+                    offenses.write(Offense(1.0));
                 }
             }
-            offenses.write(Offense(1.5));
-        }
-        Some(Hit::Person(entity, false)) => {
-            knock_down(&mut commands, entity, dir * 90.0, &mut rng.0);
-            offenses.write(Offense(1.0));
-        }
-        Some(Hit::Car(entity)) => {
-            if let Ok((_, mut car)) = cars.get_mut(entity) {
-                car.health = (car.health - 10.0).max(0.0);
+            Some(Hit::Car(entity)) => {
+                if let Ok((_, mut car)) = cars.get_mut(entity) {
+                    car.health = (car.health - spec.damage * 0.3).max(0.0);
+                }
             }
+            None => {}
         }
-        None => {}
+        spawn_tracer(&mut commands, origin, origin + pellet * distance, Color::srgb(3.0, 2.4, 1.2));
     }
     offenses.write(Offense(0.2));
     panic.write(Panic { pos: origin, radius: 150.0 });
     sfx.write(Sfx { sound: Sound::Gunshot, pos: origin, loudness: 1.0 });
-    spawn_tracer(&mut commands, origin, origin + dir * distance, Color::srgb(3.0, 2.4, 1.2));
 }
 
 fn tumble(
@@ -398,6 +420,18 @@ mod tests {
         health.since_hit = 9.0;
         health.hurt(130.0);
         assert_eq!((health.hp, health.since_hit), (0.0, 0.0));
+    }
+
+    #[test]
+    fn armour_soaks_two_thirds_of_a_hit_until_it_runs_out() {
+        let mut health = Health::new(100.0);
+        health.armour = 20.0;
+        health.hurt(15.0);
+        assert_eq!((health.hp, health.armour), (95.0, 10.0));
+        health.hurt(30.0);
+        assert_eq!((health.hp, health.armour), (75.0, 0.0), "armour gives what it has left");
+        health.hurt(10.0);
+        assert_eq!(health.hp, 65.0);
     }
 
     #[test]

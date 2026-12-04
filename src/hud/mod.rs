@@ -6,7 +6,8 @@ pub mod minimap;
 use bevy::prelude::*;
 
 use self::minimap::{METRES_PER_UNIT, Minimap, gps_route, route_length};
-use crate::combat::{Health, PLAYER_HP};
+use crate::combat::weapons::Arsenal;
+use crate::combat::{Health, MAX_ARMOUR, PLAYER_HP};
 use crate::crime::{Heat, MAX_HEAT};
 use crate::game::{GameSet, dt};
 use crate::jobs::{GOAL, Waypoint, Wallet};
@@ -53,6 +54,7 @@ pub struct Objective(pub String);
 #[derive(Component)]
 enum HudText {
     Cash,
+    Weapon,
     Objective,
     Progress,
     Gps,
@@ -61,6 +63,9 @@ enum HudText {
 
 #[derive(Component)]
 struct HealthFill;
+
+#[derive(Component)]
+struct ArmourFill;
 
 #[derive(Component)]
 struct HeatPip(u32);
@@ -120,6 +125,12 @@ fn spawn_hud(mut commands: Commands, minimap: Res<Minimap>) {
                 BackgroundColor(Color::srgb(0.85, 0.22, 0.3)),
                 HealthFill,
             ));
+        // Armour: a thin bar right under health, empty without a vest.
+        status.spawn(Node { width: px(170), height: px(3), ..default() }).with_child((
+            Node { width: Val::Percent(0.0), height: Val::Percent(100.0), ..default() },
+            BackgroundColor(Color::srgb(0.4, 0.65, 1.0)),
+            ArmourFill,
+        ));
         status.spawn(Node { column_gap: px(4), align_items: AlignItems::Center, ..default() }).with_children(|row| {
             row.spawn(label("HEAT", 11.0, DIM));
             for i in 0..MAX_HEAT as u32 {
@@ -130,6 +141,7 @@ fn spawn_hud(mut commands: Commands, minimap: Res<Minimap>) {
                 ));
             }
         });
+        status.spawn((label("", 13.0, COLD), HudText::Weapon));
     });
 
     // Job box, bottom left.
@@ -140,7 +152,7 @@ fn spawn_hud(mut commands: Commands, minimap: Res<Minimap>) {
         job.spawn((label("", 12.0, DIM), HudText::Progress));
     });
     commands.spawn((
-        label("WASD move/drive   Shift jog   E enter/exit   LMB shoot   Space handbrake   Wheel zoom", 12.0, DIM),
+        label("WASD move/drive   Shift jog   E enter/exit   LMB shoot   Q weapon   Space handbrake   Wheel zoom", 12.0, DIM),
         absolute(Some(18.0), None, None, Some(12.0)),
     ));
 
@@ -170,17 +182,20 @@ fn update_hud(
     objective: Res<Objective>,
     waypoint: Res<Waypoint>,
     mut toast: ResMut<Toast>,
-    player: Single<(&WorldPos, &Health), With<Player>>,
+    player: Single<(&WorldPos, &Health, &Arsenal), With<Player>>,
     mut texts: Query<(&HudText, &mut Text)>,
-    mut fill: Single<&mut Node, With<HealthFill>>,
+    mut fill: Single<&mut Node, (With<HealthFill>, Without<ArmourFill>)>,
+    mut armour: Single<&mut Node, (With<ArmourFill>, Without<HealthFill>)>,
     mut pips: Query<(&HeatPip, &mut BackgroundColor)>,
 ) {
     toast.ttl -= dt(&time);
-    let (pos, health) = player.into_inner();
+    let (pos, health, arsenal) = player.into_inner();
+    let (weapon, ammo) = arsenal.current();
     let gps = waypoint.0.map(|target| route_length(&gps_route(pos.0, target)) * METRES_PER_UNIT);
     for (kind, mut text) in &mut texts {
         let content = match kind {
             HudText::Cash => format_cash(wallet.cash),
+            HudText::Weapon => format!("{}  {ammo}", weapon.spec().name),
             HudText::Objective => objective.0.clone(),
             HudText::Progress => format!("{} of {} to buy into the syndicate", format_cash(wallet.cash), format_cash(GOAL)),
             HudText::Gps => gps.map_or(String::new(), |m| format!("GPS  {:.0} m", (m / 10.0).round() * 10.0)),
@@ -191,6 +206,7 @@ fn update_hud(
         }
     }
     fill.width = Val::Percent(100.0 * health.hp / PLAYER_HP);
+    armour.width = Val::Percent(100.0 * health.armour / MAX_ARMOUR);
     let flash = ((time.elapsed_secs() * 4.0) as u32).is_multiple_of(2);
     for (pip, mut color) in &mut pips {
         color.0 = if pip.0 < heat.stars() {
