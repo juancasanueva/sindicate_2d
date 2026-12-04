@@ -12,8 +12,9 @@ use self::ai::Route;
 use self::physics::{CarInput, CarSpec, CarState};
 use crate::art::models::{self, palette};
 use crate::art::textures;
-use crate::city::Walls;
-use crate::city::layout::{BLOCK, Dir, GRID, ROAD_HALF, lane_point, on_grid};
+use crate::audio::{Sfx, Sound};
+use crate::city::{SignalClock, Walls};
+use crate::city::layout::{self, BLOCK, Dir, GRID, ROAD_HALF, lane_point, on_grid};
 use crate::game::{GameRng, GameSet, dt};
 use crate::player::Player;
 use crate::projection::{self, SQUASH, z};
@@ -29,7 +30,7 @@ impl Plugin for VehiclePlugin {
             .add_message::<CarImpact>()
             .add_systems(Update, (player_drive_input, traffic_ai).in_set(GameSet::Ai))
             .add_systems(Update, (drive_cars, damage_cars).chain().in_set(GameSet::Physics))
-            .add_systems(Update, (maintain_traffic, update_headlights).in_set(GameSet::Rules));
+            .add_systems(Update, (maintain_traffic, update_headlights, crash_sounds).in_set(GameSet::Rules));
     }
 }
 
@@ -57,6 +58,7 @@ pub struct PlayerDriven;
 pub struct TrafficDriver {
     pub route: Route,
     blocked: f32,
+    honk_in: f32,
 }
 
 #[derive(Component)]
@@ -192,39 +194,59 @@ fn player_drive_input(keys: Res<ButtonInput<KeyCode>>, mut cars: Query<&mut Car,
 
 /// Things traffic stops for.
 type Obstacle = Or<(With<Car>, With<Player>)>;
+/// An obstacle and who it is: traffic, the player's car, the player on foot.
+type Blocker = (Entity, &'static WorldPos, Has<TrafficDriver>, Has<PlayerDriven>, Has<Player>);
 /// Who, if anyone, is driving a car.
 type Driven = (Has<PlayerDriven>, Has<TrafficDriver>, Has<PoliceDriver>);
 
 fn traffic_ai(
     time: Res<Time>,
+    clock: Res<SignalClock>,
     mut rng: ResMut<GameRng>,
     mut drivers: Query<(Entity, &mut Car, &mut TrafficDriver)>,
-    others: Query<(Entity, &WorldPos), Obstacle>,
+    others: Query<Blocker, Obstacle>,
+    mut sfx: MessageWriter<Sfx>,
 ) {
     let dt = dt(&time);
     for (entity, mut car, mut driver) in &mut drivers {
         driver.route.update(car.state.pos, &mut rng.0);
         let mut input = ai::seek(&car.state, driver.route.target(), 85.0);
 
+        let light = layout::signal_light(driver.route.dir.is_vertical(), clock.0);
+        if let Some(distance) = ai::stop_distance(&driver.route, car.state.pos, light) {
+            input.throttle = input.throttle.min(ai::brake_for(&car.state, distance));
+        }
+
         let fwd = car.state.forward();
-        let blocked = others.iter().any(|(other, pos)| {
-            if other == entity {
-                return false;
-            }
+        let blocker = others.iter().find(|(other, pos, ..)| {
             let rel = pos.0 - car.state.pos;
             let ahead = rel.dot(fwd);
-            ahead > 0.0 && ahead < 32.0 && rel.dot(fwd.perp()).abs() < 9.0
+            *other != entity && ahead > 0.0 && ahead < 32.0 && rel.dot(fwd.perp()).abs() < 9.0
         });
-        if blocked {
-            driver.blocked += dt;
-        } else {
-            driver.blocked = 0.0;
-        }
-        // Wait behind obstacles, but give up after a while to avoid gridlock.
-        if blocked && driver.blocked < 3.0 {
-            input.throttle = if car.state.forward_speed() > 2.0 { -1.0 } else { 0.0 };
+        driver.blocked = if blocker.is_some() { driver.blocked + dt } else { 0.0 };
+        driver.honk_in -= dt;
+        if let Some((_, _, in_traffic, by_player_car, by_player)) = blocker {
+            // Queue patiently behind traffic; lean on the horn for anyone else.
+            let rude = by_player_car || by_player || !in_traffic;
+            let patience = if in_traffic { 12.0 } else { 3.0 };
+            if driver.blocked < patience {
+                input.throttle = if car.state.forward_speed() > 2.0 { -1.0 } else { 0.0 };
+            }
+            if driver.honk_in <= 0.0 && driver.blocked > if rude { 1.0 } else { 6.0 } {
+                sfx.write(Sfx { sound: Sound::Horn, pos: car.state.pos, loudness: 0.6 });
+                driver.honk_in = rng.0.range_f32(2.5, 5.0);
+            }
         }
         car.input = input;
+    }
+}
+
+fn crash_sounds(mut impacts: MessageReader<CarImpact>, cars: Query<&Car>, mut sfx: MessageWriter<Sfx>) {
+    for impact in impacts.read() {
+        if let Ok(car) = cars.get(impact.car) {
+            let loudness = (impact.speed / 120.0).clamp(0.2, 1.0);
+            sfx.write(Sfx { sound: Sound::Crash, pos: car.state.pos, loudness });
+        }
     }
 }
 
@@ -314,7 +336,7 @@ fn maintain_traffic(
         }
         let heading = dir.vec().to_angle();
         let car = spawn_civilian(&mut commands, &mut images, &art, &beam, rng, pos, heading);
-        commands.entity(car).insert(TrafficDriver { route, blocked: 0.0 });
+        commands.entity(car).insert(TrafficDriver { route, blocked: 0.0, honk_in: 0.0 });
     }
 }
 

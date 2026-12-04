@@ -29,7 +29,7 @@ Branch: feat/stacked-city-prototype · Delivery: ask-on-risk · Test runner: `ca
 - [x] T6 S5 inline: 45° yaw, squash 0.6, zoom 4; ground and marker drawn through the inverse projection; buildings baked turned with exact screen rects.
 
 - [x] T7 S6 inline: pixels-per-unit 2 in the projection; detailed car (sedan, van, taxi, police), person (walk frames, downed frame), lamps; props (traffic lights, palms, bins, hydrants).
-- [ ] T8 S7 inline: traffic-light cycle + AI stop lines; sidewalk pedestrians; panic reactions; synthesized horn/rain/siren audio.
+- [x] T8 S7 inline: traffic-light cycle + AI stop lines; sidewalk pedestrians; panic reactions; synthesized horn/rain/siren audio.
 - [ ] T9 S8 inline: health, hitscan shooting, police officers on foot, knockdowns, going down + respawn.
 - [ ] T10 S9 inline: bars, rotated minimap + GPS distance, job box, color grade + bloom.
 
@@ -45,3 +45,4 @@ Branch: feat/stacked-city-prototype · Delivery: ask-on-risk · Test runner: `ca
 - L8: T6 verified: 49 tests (diagonal streets, round trip, depth band, turn mapping, flat diamond marker), clippy clean, offscreen frames walking and driving (front, taillights and beam aligned). Squash kept at 0.6, not 0.58, per the roofs-get-thin limit.
 - L9 (2026-12-04): "make it more like the rainy corner game" → user picked all four areas: "Detail & scale, Street life, Action, HUD & mood".
 - L10: T7 verified: 55 tests (car footprints, headlights front, person poses differ, one signal lamp lit per frame, signal axes never both green, props/signals on sidewalks), clippy clean, offscreen frames walking and in a chase. Buildings use solid voxel cores; ground and buildings baked on all cores via `util::par::par_map`.
+- L11: T8 verified: 67 tests (stop on red before the line, yellow commit distance, no signals on edge roads, braking never accelerates, sidewalk ring closed and off roads/buildings, WAV header, sounds in range, loops seamless). Traffic queues behind traffic up to 12 s, honks at the player after 1 s. Offscreen frame shows walkers and a car held at a red light. Audio needs the bevy `wav` feature; not audible in this environment, only checked by tests.

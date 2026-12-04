@@ -2,6 +2,7 @@
 
 use bevy::prelude::*;
 
+use crate::audio::SoundPlugin;
 use crate::camera::CameraPlugin;
 use crate::city::CityPlugin;
 use crate::crime::CrimePlugin;
@@ -10,6 +11,7 @@ use crate::hud::HudPlugin;
 use crate::jobs::JobsPlugin;
 use crate::player::PlayerPlugin;
 use crate::stacking::render::{place_on_screen, redraw_dynamic_stacks};
+use crate::street::StreetPlugin;
 use crate::util::rng::Rng;
 use crate::vehicle::VehiclePlugin;
 use crate::weather::WeatherPlugin;
@@ -57,6 +59,10 @@ impl Plugin for GamePlugin {
                 CameraPlugin,
                 HudPlugin,
                 DebugPlugin,
+            ))
+            .add_plugins((
+                StreetPlugin,
+                SoundPlugin,
             ))
             .add_systems(Update, (redraw_dynamic_stacks, place_on_screen).in_set(GameSet::Present));
     }

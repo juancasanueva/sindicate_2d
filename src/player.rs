@@ -11,6 +11,7 @@ use crate::city::{City, Walls};
 use crate::crime::Offense;
 use crate::game::{GameRng, GameSet, dt};
 use crate::hud::Toast;
+use crate::street::Panic;
 use crate::projection;
 use crate::stacking::render::{DynamicStack, Heading, WorldPos, dynamic_stack};
 use crate::stacking::sheet::{SliceSheet, Voxel};
@@ -42,9 +43,9 @@ pub struct Player {
 
 /// Someone running away from a carjacking.
 #[derive(Component)]
-struct Fleeing {
-    vel: Vec2,
-    ttl: f32,
+pub struct Fleeing {
+    pub vel: Vec2,
+    pub ttl: f32,
 }
 
 /// Throws the player out of their car (busted, delivered, ...).
@@ -171,6 +172,7 @@ fn enter_or_exit(
     mut rng: ResMut<GameRng>,
     mut toast: ResMut<Toast>,
     mut offenses: MessageWriter<Offense>,
+    mut panic: MessageWriter<Panic>,
     player: Single<(&mut Player, &mut WorldPos, &mut Visibility)>,
     mut cars: Query<(Entity, &mut Car, Has<TrafficDriver>, Has<PoliceDriver>)>,
 ) {
@@ -206,6 +208,7 @@ fn enter_or_exit(
         car_commands.remove::<TrafficDriver>();
         offenses.write(Offense(1.0));
         toast.show("Carjacked!");
+        panic.write(Panic { pos: state.pos, radius: 90.0 });
         let away = state.forward().perp();
         let frames = rng.0.pick(&art.people).clone();
         commands.spawn((

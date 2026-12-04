@@ -1,6 +1,7 @@
 //! Sindicate: a rainy night-city crime game drawn with sprite stacks.
 
 pub mod art;
+pub mod audio;
 pub mod camera;
 pub mod city;
 pub mod crime;
@@ -11,6 +12,7 @@ pub mod jobs;
 pub mod player;
 pub mod projection;
 pub mod stacking;
+pub mod street;
 pub mod util;
 pub mod vehicle;
 pub mod weather;

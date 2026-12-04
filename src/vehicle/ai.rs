@@ -6,7 +6,7 @@ use std::f32::consts::{PI, TAU};
 use bevy::math::Vec2;
 
 use super::physics::{CarInput, CarState};
-use crate::city::layout::{BLOCK, Dir, GRID, ROAD_HALF, lane_point, nearest_line, on_grid};
+use crate::city::layout::{BLOCK, Dir, GRID, Light, ROAD_HALF, lane_point, nearest_line, on_grid};
 use crate::util::rng::Rng;
 
 pub fn wrap_angle(a: f32) -> f32 {
@@ -111,6 +111,30 @@ impl Route {
     }
 }
 
+/// Distance from the stop line within which a car reacts to a signal.
+const STOP_LOOKAHEAD: f32 = 46.0;
+/// Closer than this on yellow, a car goes through rather than slam the brakes.
+const YELLOW_COMMIT: f32 = 12.0;
+
+/// How far ahead the stop line of the next signalled intersection is, if the
+/// car must stop there for `light`. Only inner intersections have signals, and
+/// a car already turning through one never stops.
+pub fn stop_distance(route: &Route, pos: Vec2, light: Light) -> Option<f32> {
+    let signalled = |line: i32| (1..GRID).contains(&line);
+    if route.exit.is_some() || !signalled(route.crossing) || !signalled(route.road) || light == Light::Green {
+        return None;
+    }
+    let to_line = (route.crossing_point() - pos).dot(route.dir.vec()) - (ROAD_HALF + 3.0);
+    let commit = if light == Light::Yellow { YELLOW_COMMIT } else { 0.0 };
+    (to_line > commit && to_line < STOP_LOOKAHEAD).then_some(to_line)
+}
+
+/// Throttle that brings the car to rest `distance` ahead.
+pub fn brake_for(state: &CarState, distance: f32) -> f32 {
+    let wanted = (distance - 2.0).max(0.0) * 1.6;
+    ((wanted - state.forward_speed()) / 20.0).clamp(-1.0, 0.0)
+}
+
 fn step(dir: Dir, line: i32) -> i32 {
     match dir {
         Dir::North | Dir::East => line + 1,
@@ -154,6 +178,49 @@ pub fn police_target(pos: Vec2, goal: Vec2) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn route_towards(crossing_line: i32, gap: f32) -> (Route, Vec2) {
+        // Driving north on road 2, the stop line `gap` ahead.
+        let line_y = crossing_line as f32 * BLOCK - ROAD_HALF - 3.0;
+        let pos = lane_point(Dir::North, 2, line_y - gap);
+        (Route::new(Dir::North, 2, pos), pos)
+    }
+
+    #[test]
+    fn traffic_stops_on_red_before_the_line() {
+        let (route, pos) = route_towards(3, 20.0);
+        let d = stop_distance(&route, pos, Light::Red).expect("must stop on red");
+        assert!((d - 20.0).abs() < 0.01);
+        assert_eq!(stop_distance(&route, pos, Light::Green), None);
+    }
+
+    #[test]
+    fn yellow_close_to_the_line_goes_through() {
+        assert!(stop_distance(&route_towards(3, 30.0).0, route_towards(3, 30.0).1, Light::Yellow).is_some());
+        let (route, pos) = route_towards(3, 6.0);
+        assert_eq!(stop_distance(&route, pos, Light::Yellow), None);
+    }
+
+    #[test]
+    fn cars_past_the_line_or_far_away_keep_going() {
+        let (route, pos) = route_towards(3, -4.0);
+        assert_eq!(stop_distance(&route, pos, Light::Red), None);
+        let (route, pos) = route_towards(3, 90.0);
+        assert_eq!(stop_distance(&route, pos, Light::Red), None);
+    }
+
+    #[test]
+    fn edge_roads_have_no_signals() {
+        let (route, pos) = route_towards(GRID, 20.0);
+        assert_eq!(stop_distance(&route, pos, Light::Red), None);
+    }
+
+    #[test]
+    fn braking_never_accelerates() {
+        let state = CarState { pos: Vec2::ZERO, heading: 0.0, vel: Vec2::new(60.0, 0.0) };
+        assert!(brake_for(&state, 5.0) < 0.0);
+        assert!(brake_for(&state, 200.0) <= 0.0);
+    }
     use crate::city::layout::on_road;
     use crate::vehicle::physics::{CarSpec, step as drive};
 
