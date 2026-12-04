@@ -14,21 +14,25 @@ cargo run
 | WASD | Walk / drive |
 | Shift | Jog |
 | E | Enter or leave a car (taking an occupied one is a carjacking) |
+| Left mouse | Shoot (on foot, hold to keep firing) |
 | Space | Handbrake (drift) |
-| Mouse wheel | Zoom (integer steps, 2x to 5x) |
+| Mouse wheel | Zoom (integer steps, 1x to 3x) |
 
-Heat rises when you steal cars or crash into them. Police are dispatched per star. Stay out of their sight to cool down, and stay fast or they will box you in and bust you. The chop shop only buys when you have no heat.
+Heat rises when you steal cars, crash into them, shoot, or knock people down. Police are dispatched per star. Stay out of their sight to cool down, and stay fast or they will box you in and bust you. From two stars up, officers get out of their cruisers and shoot back. If your health runs out you wake up at the clinic, minus part of your cash. The chop shop only buys when you have no heat.
+
+The streets are alive: traffic stops at signals, queues, and honks when you block it; pedestrians walk the sidewalks and run from carjackings, crashes and gunfire. The HUD shows cash, health and heat (top left), the current job (bottom left), and a minimap turned like the camera with a GPS route and distance (bottom right). All sounds (horn, siren, rain, gunshots, crashes) are synthesized at startup.
 
 ## How the sprite stacking works
 
 All art is procedural: voxel models (`src/art/models.rs`) are cut into **slice sheets**, one top-down layer per pixel of height (`src/stacking/sheet.rs`).
-`src/stacking/raster.rs` draws a stack on the CPU. Each slice is turned by the same angle, squashed by the camera tilt (`SQUASH = 0.75`), and lifted 1 px above the one below. Sampling is nearest neighbor and maps backwards, so turned slices have no holes. The outline is drawn once on the finished stack.
+`src/stacking/raster.rs` draws a stack on the CPU. Each slice is turned by the same angle, squashed by the camera tilt (`SQUASH = 0.6`), and lifted 1 px above the one below. Sampling is nearest neighbor and maps backwards, so turned slices have no holes. The outline is drawn once on the finished stack.
 The result is an ordinary Bevy `Image` on an ordinary `Sprite`, sorted by the point where the object touches the ground:
 
-- Things that never turn (buildings, lamps) are baked once at startup.
-- Cars and people are redrawn into a fixed-size buffer whenever their heading changes by 2 degrees, or when a siren frame flips.
+- Things that never turn (buildings, lamps, palms, street furniture) are baked once at startup, on all cores.
+- Cars, people and traffic signals are redrawn into a fixed-size buffer whenever their heading changes by 2 degrees or their frame changes (walk cycle, lying down, siren, signal light).
+- A single depth per sprite can't order things beside a big building, so sprites over a building are pushed behind it when they are past a back wall (north or west) and in front when past a front wall (south or east).
 
-World units are pixels. The screen position is `(round(x), round(y * SQUASH))`. The camera uses integer zoom and nearest filtering, so everything stays pixel-crisp.
+The camera is turned 45 degrees, so streets run diagonally. A world point is rotated by the camera yaw, scaled by `PPU = 2` (art has two voxels per world unit), and its vertical axis squashed: `screen = round(c.x, c.y * SQUASH)`. Physics, AI and collisions stay in world units. The camera uses integer zoom and nearest filtering, so everything stays pixel-crisp. Bloom picks up lamps, neon, headlights and muzzle flashes, and a light color grade lifts saturation.
 
 ## Layout
 
@@ -36,17 +40,22 @@ World units are pixels. The screen position is `(round(x), round(y * SQUASH))`. 
 | --- | --- |
 | `src/stacking/` | Slice sheets, rasterizer, Bevy glue (`WorldPos`, `Heading`, `DynamicStack`) |
 | `src/art/` | Procedural voxel models and textures (ground, light pools, beams) |
-| `src/city/` | Seeded road grid, blocks, lamps, parking (`layout.rs` is pure data) |
-| `src/vehicle/` | Arcade physics (`physics.rs`), traffic and police driving (`ai.rs`), car systems |
-| `src/player.rs`, `src/crime.rs`, `src/jobs.rs` | On foot, heat and police, chop-shop payouts |
-| `src/weather.rs`, `src/camera.rs`, `src/hud.rs` | Rain, follow camera, text HUD |
+| `src/city/` | Seeded road grid, blocks, lamps, props, signals and their cycle, parking (`layout.rs` is pure data) |
+| `src/vehicle/` | Arcade physics (`physics.rs`), traffic, stop lines and police driving (`ai.rs`), car systems |
+| `src/street.rs` | Pedestrians on sidewalk loops, panic |
+| `src/combat/` | Hitscan (`ray.rs`), shooting, knockdowns, health, officers on foot (`police.rs`) |
+| `src/audio/` | Sound synthesis to WAV (`synth.rs`) and playback |
+| `src/player.rs`, `src/crime.rs`, `src/jobs.rs` | On foot, heat and police, chop-shop payouts and the GPS waypoint |
+| `src/weather.rs`, `src/camera.rs`, `src/hud/` | Rain, follow camera with bloom and grading, HUD and minimap |
 | `src/debug.rs` | Scripted checks (below) |
 
 ## Checks
 
 ```sh
-cargo test       # stacking, physics, AI routing, layout, projection
+cargo test       # stacking, physics, AI routing and stop lines, layout, projection, hitscan, sound, GPS
 cargo clippy --all-targets
 SINDICATE_SCREENSHOT=shot.png cargo run                         # renders offscreen, saves, quits
-SINDICATE_DEMO=drive SINDICATE_SHOT_AT=6 SINDICATE_SCREENSHOT=shot.png cargo run
+SINDICATE_DEMO=drive SINDICATE_SHOT_AT=6 SINDICATE_SCREENSHOT=shot.png cargo run   # steal a car, drive in circles
+SINDICATE_DEMO=shoot SINDICATE_SHOT_AT=14 SINDICATE_SCREENSHOT=shot.png cargo run  # gunfight with the police
+SINDICATE_DEMO=sort SINDICATE_SHOT_AT=2 SINDICATE_SCREENSHOT=shot.png cargo run    # people around one building, to check occlusion
 ```

@@ -34,8 +34,30 @@ pub struct Walls(pub Vec<Rect>);
 /// hides the player.
 #[derive(Component)]
 pub struct Building {
+    pub rect: Rect,
     screen_rect: Rect,
     depth: f32,
+}
+
+/// Where a ground point lies relative to a building, as the camera sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// Past a back wall (north or west): hidden by the building.
+    Behind,
+    /// Past a front wall (south or east): drawn over it.
+    InFront,
+}
+
+/// Which side of the footprint `p` is on; `None` inside or at the two side
+/// corners, where the single-point depth already agrees with the walls.
+pub fn side_of(footprint: Rect, p: Vec2) -> Option<Side> {
+    let behind = p.y > footprint.max.y || p.x < footprint.min.x;
+    let front = p.y < footprint.min.y || p.x > footprint.max.x;
+    match (behind, front) {
+        (true, false) => Some(Side::Behind),
+        (false, true) => Some(Side::InFront),
+        _ => None,
+    }
 }
 
 pub struct CityPlugin;
@@ -77,12 +99,14 @@ fn spawn_city(
     let drawn = par_map(spots, |(rect, floors, seed)| {
         let size = rect.size() * PPU;
         let model = models::building(size.x as usize, size.y as usize, floors, &mut Rng::new(seed));
-        (rect.center(), draw_static(&model.to_slice_sheet(), facing_south))
+        (rect, draw_static(&model.to_slice_sheet(), facing_south))
     });
-    for (center, stack) in drawn {
+    for (rect, stack) in drawn {
+        let center = rect.center();
         let baked = upload_static(&mut images, &stack);
         let screen_rect = baked.screen_rect(projection::to_screen(center));
-        commands.spawn((static_sprite(&baked, center), Building { screen_rect, depth: projection::depth(center) }));
+        let building = Building { rect, screen_rect, depth: projection::depth(center) };
+        commands.spawn((static_sprite(&baked, center), building));
     }
 
     let lamp = models::street_lamp().to_slice_sheet();
@@ -146,11 +170,56 @@ fn run_signals(time: Res<Time>, mut clock: ResMut<SignalClock>, mut signals: Que
     }
 }
 
+/// One depth per sprite can't order things beside a big footprint, so sprites
+/// over a building are pushed behind or in front of it by the wall they are past.
+pub fn sort_around_buildings(
+    buildings: Query<&Building>,
+    mut things: Query<(&WorldPos, &Depth, &mut Transform), Without<Building>>,
+) {
+    for (pos, depth, mut transform) in &mut things {
+        if !matches!(depth, Depth::Sorted) {
+            continue;
+        }
+        let screen = projection::to_screen(pos.0);
+        for building in &buildings {
+            if !building.screen_rect.contains(screen) {
+                continue;
+            }
+            let z = &mut transform.translation.z;
+            match side_of(building.rect, pos.0) {
+                Some(Side::Behind) => *z = z.min(building.depth - 0.01),
+                Some(Side::InFront) => *z = z.max(building.depth + 0.01),
+                None => {}
+            }
+        }
+    }
+}
+
 fn fade_occluding_buildings(player: Single<&WorldPos, With<Player>>, mut buildings: Query<(&Building, &mut Sprite)>) {
     let screen = projection::to_screen(player.0);
     let behind = projection::depth(player.0);
     for (building, mut sprite) in &mut buildings {
-        let hidden = behind < building.depth && building.screen_rect.contains(screen);
+        let drawn_behind = match side_of(building.rect, player.0) {
+            Some(Side::Behind) => true,
+            Some(Side::InFront) => false,
+            None => behind < building.depth,
+        };
+        let hidden = drawn_behind && building.screen_rect.contains(screen);
         sprite.color = Color::srgba(1.0, 1.0, 1.0, if hidden { 0.35 } else { 1.0 });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn back_walls_hide_and_front_walls_show() {
+        let footprint = Rect::new(0.0, 0.0, 100.0, 80.0);
+        assert_eq!(side_of(footprint, Vec2::new(50.0, 90.0)), Some(Side::Behind), "north");
+        assert_eq!(side_of(footprint, Vec2::new(-6.0, 10.0)), Some(Side::Behind), "west, near the south-west corner");
+        assert_eq!(side_of(footprint, Vec2::new(50.0, -6.0)), Some(Side::InFront), "south");
+        assert_eq!(side_of(footprint, Vec2::new(106.0, 70.0)), Some(Side::InFront), "east, near the north-east corner");
+        assert_eq!(side_of(footprint, Vec2::new(-6.0, -6.0)), None, "south-west corner is ambiguous");
     }
 }

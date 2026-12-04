@@ -31,7 +31,7 @@ Branch: feat/stacked-city-prototype · Delivery: ask-on-risk · Test runner: `ca
 - [x] T7 S6 inline: pixels-per-unit 2 in the projection; detailed car (sedan, van, taxi, police), person (walk frames, downed frame), lamps; props (traffic lights, palms, bins, hydrants).
 - [x] T8 S7 inline: traffic-light cycle + AI stop lines; sidewalk pedestrians; panic reactions; synthesized horn/rain/siren audio.
 - [x] T9 S8 inline: health, hitscan shooting, police officers on foot, knockdowns, going down + respawn.
-- [ ] T10 S9 inline: bars, rotated minimap + GPS distance, job box, color grade + bloom.
+- [x] T10 S9 inline: bars, rotated minimap + GPS distance, job box, color grade + bloom.
 
 ## Log
 
@@ -47,3 +47,4 @@ Branch: feat/stacked-city-prototype · Delivery: ask-on-risk · Test runner: `ca
 - L10: T7 verified: 55 tests (car footprints, headlights front, person poses differ, one signal lamp lit per frame, signal axes never both green, props/signals on sidewalks), clippy clean, offscreen frames walking and in a chase. Buildings use solid voxel cores; ground and buildings baked on all cores via `util::par::par_map`.
 - L11: T8 verified: 67 tests (stop on red before the line, yellow commit distance, no signals on edge roads, braking never accelerates, sidewalk ring closed and off roads/buildings, WAV header, sounds in range, loops seamless). Traffic queues behind traffic up to 12 s, honks at the player after 1 s. Offscreen frame shows walkers and a car held at a red light. Audio needs the bevy `wav` feature; not audible in this environment, only checked by tests.
 - L12: T9 verified: 74 tests (ray hits nearest target, walls stop bullets, behind/out-of-range safe, officer aim falls off, health clamps, clinic bill within wallet). `SINDICATE_DEMO=shoot` run: bystanders knocked down, heat 5, officers deploy and shoot, player went down and was patched up (logged). Fixed: deployed cruisers now count toward the dispatch quota (pile-up); no on-foot arrests at armed heat (shootout instead).
+- L13: T10 verified: 79 tests (GPS route axis-aligned along roads, minimap pixel/world round trip with up = screen up, cash separators, building side rule). Offscreen frames: status panel, job box, rotated minimap with route and `GPS 60 m`, flashing heat pips. First grade (temperature 0.06, exposure 0.15) crushed green (roof (48,52,67) -> (54,20,53)); neutral grade measured clean, final grade is saturation-only. Found while checking: people beside big buildings drew over roofs (single-point depth); fixed by ordering against the wall they are past, checked with the deterministic `SINDICATE_DEMO=sort` frame.

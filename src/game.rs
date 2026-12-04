@@ -66,6 +66,9 @@ impl Plugin for GamePlugin {
                 CombatPlugin,
                 SoundPlugin,
             ))
-            .add_systems(Update, (redraw_dynamic_stacks, place_on_screen).in_set(GameSet::Present));
+            .add_systems(
+                Update,
+                (redraw_dynamic_stacks, (place_on_screen, crate::city::sort_around_buildings).chain()).in_set(GameSet::Present),
+            );
     }
 }

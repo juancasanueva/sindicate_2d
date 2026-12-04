@@ -23,6 +23,7 @@ pub struct JobsPlugin;
 impl Plugin for JobsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Wallet>()
+            .init_resource::<Waypoint>()
             .add_systems(Startup, spawn_markers)
             .add_systems(Update, (deliver, set_objective).in_set(GameSet::Rules))
             .add_systems(Update, (pulse_marker, point_arrow).in_set(GameSet::Present));
@@ -100,15 +101,35 @@ fn deliver(
     }
 }
 
-fn set_objective(mut objective: ResMut<Objective>, heat: Res<Heat>, wallet: Res<Wallet>, player: Single<&Player>) {
-    objective.0 = if wallet.cash >= GOAL {
-        "The syndicate is yours. Keep driving.".into()
+/// Where the GPS points, if anywhere.
+#[derive(Resource, Default)]
+pub struct Waypoint(pub Option<Vec2>);
+
+#[allow(clippy::too_many_arguments)]
+fn set_objective(
+    mut objective: ResMut<Objective>,
+    mut waypoint: ResMut<Waypoint>,
+    city: Res<City>,
+    heat: Res<Heat>,
+    wallet: Res<Wallet>,
+    player: Single<(&Player, &WorldPos)>,
+    cars: Query<&Car>,
+) {
+    let (player, pos) = player.into_inner();
+    let nearest_car = || {
+        cars.iter()
+            .filter(|c| c.kind == CarKind::Civilian && c.health > 0.0)
+            .map(|c| c.state.pos)
+            .min_by(|a, b| a.distance(pos.0).total_cmp(&b.distance(pos.0)))
+    };
+    (objective.0, waypoint.0) = if wallet.cash >= GOAL {
+        ("The syndicate is yours. Keep driving.".into(), None)
     } else if player.driving.is_none() {
-        format!("Steal a car [E]   (${} / ${GOAL})", wallet.cash)
+        ("Steal a car [E]. The shop pays by condition.".into(), nearest_car())
     } else if heat.level > 0.0 {
-        "Lose the cops".into()
+        ("Lose the cops. The shop won't take a hot car.".into(), None)
     } else {
-        "Bring the car to the chop shop".into()
+        ("Drive to the chop shop. Dents cost you.".into(), Some(city.0.garage_drop))
     };
 }
 

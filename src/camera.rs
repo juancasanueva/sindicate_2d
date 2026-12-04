@@ -1,7 +1,10 @@
 //! Pixel-perfect follow camera with integer zoom.
 
 use bevy::input::mouse::MouseWheel;
+use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
+use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
+use bevy::render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection};
 
 use crate::art::textures;
 use crate::city::City;
@@ -41,6 +44,16 @@ pub struct MainCamera {
 #[derive(Component)]
 struct Vignette;
 
+/// Night grade: warm amber lights over cool blue shadows.
+fn grade() -> ColorGrading {
+    ColorGrading {
+        global: ColorGradingGlobal { post_saturation: 1.1, ..default() },
+        shadows: ColorGradingSection { saturation: 1.1, ..default() },
+        midtones: ColorGradingSection { saturation: 1.05, ..default() },
+        highlights: ColorGradingSection { saturation: 1.15, gain: 1.06, ..default() },
+    }
+}
+
 fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>, city: Res<City>) {
     let zoom = 2;
     commands.spawn((
@@ -48,6 +61,16 @@ fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>, city:
         Projection::from(OrthographicProjection { scale: 1.0 / zoom as f32, ..OrthographicProjection::default_2d() }),
         MainCamera { zoom, focus: city.0.player_start },
         IsDefaultUiCamera,
+        Tonemapping::TonyMcMapface,
+        DebandDither::Enabled,
+        // Only lamps, neon, headlights and muzzle flashes cross the threshold.
+        Bloom {
+            intensity: 0.16,
+            prefilter: BloomPrefilter { threshold: 0.62, threshold_softness: 0.25 },
+            composite_mode: BloomCompositeMode::Additive,
+            ..Bloom::NATURAL
+        },
+        grade(),
     ));
     commands.spawn((
         Sprite::from_image(images.add(textures::vignette(64, 36))),

@@ -4,6 +4,7 @@
 //!   (so it works even when the window is hidden), saves it after
 //!   `SINDICATE_SHOT_AT` seconds (default 4) and quits.
 //! - `SINDICATE_DEMO=drive` gets into the nearest car and drives in a circle.
+//! - `SINDICATE_DEMO=sort` stands people around one building: behind its back walls (hidden) and before its front walls.
 //! - `SINDICATE_DEMO=shoot` fires at the nearest bystander until the police turn up.
 
 use bevy::camera::RenderTarget;
@@ -27,6 +28,9 @@ impl Plugin for DebugPlugin {
             app.insert_resource(Capture { path, at, taken: None, target: Handle::default() })
                 .add_systems(PostStartup, render_offscreen)
                 .add_systems(Update, capture);
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("sort") {
+            app.add_systems(PostStartup, demo_sort);
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("shoot") {
             app.add_systems(Update, demo_shoot.before(GameSet::Input));
@@ -117,3 +121,32 @@ fn demo_shoot(
         shots.write(crate::combat::ShootAt(target));
     }
 }
+
+fn demo_sort(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    art: Res<crate::player::PersonArt>,
+    buildings: Query<&crate::city::Building>,
+    player: Single<&mut WorldPos, With<Player>>,
+) {
+    // The building nearest the middle of the city, people on all four sides.
+    let middle = Vec2::splat(800.0);
+    let Some(rect) = buildings.iter().map(|b| b.rect).min_by(|a, b| a.center().distance(middle).total_cmp(&b.center().distance(middle))) else {
+        return;
+    };
+    let c = rect.center();
+    let spots = [
+        Vec2::new(c.x, rect.max.y + 4.0),
+        Vec2::new(rect.max.x - 6.0, rect.max.y + 4.0),
+        Vec2::new(rect.min.x - 4.0, c.y),
+        Vec2::new(rect.min.x - 4.0, rect.min.y + 6.0),
+        Vec2::new(c.x, rect.min.y - 4.0),
+        Vec2::new(rect.max.x + 4.0, c.y),
+    ];
+    for pos in spots {
+        commands.spawn(crate::stacking::render::dynamic_stack(&mut images, art.people[0].clone(), pos, 0.0));
+    }
+    // The camera follows the player: park them south of the building.
+    player.into_inner().0 = Vec2::new(c.x, rect.min.y - 30.0);
+}
+
