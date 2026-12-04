@@ -175,6 +175,35 @@ pub fn police_target(pos: Vec2, goal: Vec2) -> Vec2 {
     .clamp(Vec2::ZERO, Vec2::splat(GRID as f32 * BLOCK))
 }
 
+/// Police closer than this to the player's car stop routing and close in.
+pub const ENGAGE: f32 = 150.0;
+/// Slower than this, the player's car gets boxed in instead of rammed.
+const BOX_SPEED: f32 = 40.0;
+/// Center distance of the front and rear box-in spots (a car is 22 long).
+const BOX_GAP: f32 = 25.0;
+const BOX_SIDE: f32 = 15.0;
+
+/// Where a police car closing in on the player's car aims, and how fast.
+/// `role` is its rank by distance among the cars closing in (0 = nearest).
+/// A moving player gets rammed: every car aims where the player is heading.
+/// A slow one gets boxed in: cars pull up at the front, the back, then the sides.
+pub fn police_goal(role: usize, me: &CarState, player: &CarState) -> (Vec2, f32) {
+    if player.vel.length() > BOX_SPEED {
+        let lead = (me.pos.distance(player.pos) / 250.0).clamp(0.0, 1.0);
+        return (player.pos + player.vel * lead, 260.0);
+    }
+    let forward = player.forward();
+    let right = Vec2::new(forward.y, -forward.x);
+    let spot = match role {
+        0 => player.pos + forward * BOX_GAP,
+        1 => player.pos - forward * BOX_GAP,
+        n => player.pos + right * BOX_SIDE * if n % 2 == 0 { 1.0 } else { -1.0 },
+    };
+    // Slow down on the way in and stop on the spot.
+    let cruise = ((me.pos.distance(spot) - 4.0) * 2.0).clamp(0.0, 200.0);
+    (spot, cruise)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +302,32 @@ mod tests {
         assert_eq!(target, Vec2::new(2.0 * BLOCK, 3.0 * BLOCK));
         let close = Vec2::new(2.0 * BLOCK, 2.0 * BLOCK + 60.0);
         assert_eq!(police_target(pos, close), close);
+    }
+
+    #[test]
+    fn a_moving_player_is_rammed_where_they_are_heading() {
+        let mut player = CarState::new(Vec2::new(500.0, 500.0), 0.0);
+        player.vel = Vec2::new(120.0, 0.0);
+        let me = CarState::new(Vec2::new(500.0, 400.0), 0.0);
+        let (goal, cruise) = police_goal(0, &me, &player);
+        assert!(goal.x > player.pos.x, "leads the target");
+        assert_eq!(cruise, 260.0);
+        // Right behind, there is nothing to lead.
+        let close = CarState::new(player.pos, 0.0);
+        assert_eq!(police_goal(1, &close, &player).0, player.pos);
+    }
+
+    #[test]
+    fn a_stopped_player_is_boxed_in_front_back_and_sides() {
+        let player = CarState::new(Vec2::new(500.0, 500.0), 0.0);
+        let me = CarState::new(Vec2::new(300.0, 300.0), 0.0);
+        let spots: Vec<Vec2> = (0..4).map(|role| police_goal(role, &me, &player).0 - player.pos).collect();
+        assert!(spots[0].x > 20.0 && spots[0].y.abs() < 1e-3, "front {:?}", spots[0]);
+        assert!(spots[1].x < -20.0 && spots[1].y.abs() < 1e-3, "back {:?}", spots[1]);
+        assert!(spots[2].y * spots[3].y < 0.0, "both sides");
+        // Fast when far, stopped on the spot.
+        assert!(police_goal(0, &me, &player).1 > 100.0);
+        let there = CarState::new(player.pos + Vec2::new(BOX_GAP, 0.0), 0.0);
+        assert_eq!(police_goal(0, &there, &player).1, 0.0);
     }
 }

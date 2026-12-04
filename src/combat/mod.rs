@@ -21,6 +21,7 @@ use crate::stacking::render::{DynamicStack, Heading, WorldPos};
 use crate::street::{Panic, Pedestrian};
 use crate::util::rng::Rng;
 use crate::vehicle::physics::CIRCLE_RADIUS;
+use crate::vehicle::damage::{Explosion, blast_falloff};
 use crate::vehicle::{Car, PlayerDriven};
 
 pub const PLAYER_HP: f32 = 100.0;
@@ -45,7 +46,7 @@ impl Plugin for CombatPlugin {
             .add_systems(Update, (tumble, run_over).chain().in_set(GameSet::Physics))
             .add_systems(
                 Update,
-                (player_fire, police::deploy_officers, police::stand_down, go_down, recover)
+                (player_fire, police::deploy_officers, police::stand_down, blast_people, go_down, recover)
                     .chain()
                     .in_set(GameSet::Rules),
             )
@@ -276,6 +277,39 @@ fn run_over(
             health.hurt(speed * 0.3);
             let shove = (player_pos.0 - car.state.pos).normalize_or_zero() * 10.0;
             player_pos.0 += shove;
+        }
+    }
+}
+
+/// A car blew up: people nearby are thrown down; the player on foot nearby,
+/// or still inside that car, gets hurt (and thrown out).
+#[allow(clippy::too_many_arguments)]
+fn blast_people(
+    mut commands: Commands,
+    mut rng: ResMut<GameRng>,
+    mut blasts: MessageReader<Explosion>,
+    people: Query<(Entity, &WorldPos), PersonFilter>,
+    player: Single<(&Player, &WorldPos, &mut Health)>,
+    mut exits: MessageWriter<ForceExit>,
+    mut panic: MessageWriter<Panic>,
+) {
+    let (player, player_pos, mut health) = player.into_inner();
+    for blast in blasts.read() {
+        panic.write(Panic { pos: blast.pos, radius: 220.0 });
+        for (entity, pos) in &people {
+            let away = pos.0 - blast.pos;
+            let hit = blast_falloff(away.length(), blast.radius * 1.2);
+            if hit > 0.0 {
+                knock_down(&mut commands, entity, away.normalize_or_zero() * (60.0 + 120.0 * hit), &mut rng.0);
+            }
+        }
+        let inside = player.driving == Some(blast.car);
+        let hit = if inside { 1.0 } else if player.driving.is_none() { blast_falloff(player_pos.0.distance(blast.pos), blast.radius * 1.2) } else { 0.0 };
+        if hit > 0.0 {
+            health.hurt(75.0 * hit);
+        }
+        if inside {
+            exits.write(ForceExit);
         }
     }
 }

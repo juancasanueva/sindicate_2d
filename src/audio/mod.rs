@@ -31,6 +31,7 @@ pub enum Sound {
     Horn,
     Gunshot,
     Crash,
+    Explosion,
 }
 
 /// Play a one-shot at a world position, `loudness` in 0..=1.
@@ -46,6 +47,7 @@ pub struct Sounds {
     horn: Handle<AudioSource>,
     gunshot: Handle<AudioSource>,
     crash: Handle<AudioSource>,
+    explosion: Handle<AudioSource>,
     siren: Handle<AudioSource>,
     rain: Handle<AudioSource>,
 }
@@ -58,6 +60,7 @@ impl FromWorld for Sounds {
             horn: add(synth::horn()),
             gunshot: add(synth::gunshot()),
             crash: add(synth::crash()),
+            explosion: add(synth::explosion()),
             siren: add(synth::siren()),
             rain: add(synth::rain()),
         }
@@ -97,6 +100,7 @@ fn play_sfx(
             Sound::Horn => &sounds.horn,
             Sound::Gunshot => &sounds.gunshot,
             Sound::Crash => &sounds.crash,
+            Sound::Explosion => &sounds.explosion,
         };
         commands.spawn((AudioPlayer::new(source.clone()), PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume))));
     }

@@ -11,7 +11,7 @@ use crate::combat::police::{ARMED_HEAT, Deployed};
 use crate::jobs::Wallet;
 use crate::player::{ForceExit, Player};
 use crate::stacking::render::{DynamicStack, WorldPos};
-use crate::vehicle::ai::{police_target, seek};
+use crate::vehicle::ai::{ENGAGE, police_goal, police_target, seek};
 use crate::vehicle::{BeamImage, Car, CarArt, CarImpact, CarKind, PlayerDriven, PoliceDriver, spawn_car};
 
 pub const MAX_HEAT: f32 = 5.0;
@@ -118,16 +118,32 @@ fn apply_heat(
     }
 }
 
-fn police_drive(player: Single<&WorldPos, With<Player>>, mut police: Query<&mut Car, With<PoliceDriver>>, heat: Res<Heat>) {
-    for mut car in &mut police {
+fn police_drive(
+    player: Single<(&Player, &WorldPos)>,
+    player_cars: Query<&Car, Without<PoliceDriver>>,
+    mut police: Query<(Entity, &mut Car), With<PoliceDriver>>,
+    heat: Res<Heat>,
+) {
+    let (driver, player) = player.into_inner();
+    let target = driver.driving.and_then(|e| player_cars.get(e).ok()).map(|c| c.state);
+    // Rank the cars closing in by distance: the nearest takes the front.
+    let mut closing: Vec<(Entity, f32)> =
+        police.iter().map(|(e, c)| (e, c.state.pos.distance(player.0))).filter(|(_, d)| *d < ENGAGE).collect();
+    closing.sort_by(|a, b| a.1.total_cmp(&b.1));
+    for (entity, mut car) in &mut police {
         if heat.level <= 0.0 {
             // Called off: cruise away from the player.
             let away = car.state.pos + (car.state.pos - player.0).normalize_or_zero() * 200.0;
             car.input = seek(&car.state, police_target(car.state.pos, away), 90.0);
             continue;
         }
-        let target = police_target(car.state.pos, player.0);
-        car.input = seek(&car.state, target, 230.0);
+        if let (Some(target), Some(role)) = (target, closing.iter().position(|(e, _)| *e == entity)) {
+            let (goal, cruise) = police_goal(role, &car.state, &target);
+            car.input = seek(&car.state, goal, cruise);
+            continue;
+        }
+        let goal = police_target(car.state.pos, player.0);
+        car.input = seek(&car.state, goal, 230.0);
     }
 }
 

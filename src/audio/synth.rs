@@ -126,6 +126,25 @@ pub fn crash() -> Vec<f32> {
         .collect()
 }
 
+/// A blast: a sharp crack into a long, low, rolling rumble.
+pub fn explosion() -> Vec<f32> {
+    let len = seconds(1.6);
+    let mut rng = Rng::new(9);
+    let (mut low, mut lower) = (0.0f32, 0.0f32);
+    (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let noise = rng.range_f32(-1.0, 1.0);
+            low += (noise - low) * 0.08;
+            lower += (low - lower) * 0.05;
+            let crack = noise * (-t * 40.0).exp();
+            let rumble = lower * 9.0 * (-t * 2.2).exp();
+            let boom = (TAU * 48.0 * t).sin() * (-t * 5.0).exp();
+            ((crack + rumble + boom) * 1.8).tanh() * 0.9 * envelope(i, len, 10, seconds(0.2))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,7 +162,7 @@ mod tests {
 
     #[test]
     fn every_sound_stays_in_range_and_is_audible() {
-        for (name, s) in [("horn", horn()), ("siren", siren()), ("rain", rain()), ("gunshot", gunshot()), ("crash", crash())] {
+        for (name, s) in [("horn", horn()), ("siren", siren()), ("rain", rain()), ("gunshot", gunshot()), ("crash", crash()), ("explosion", explosion())] {
             assert!(!s.is_empty(), "{name}");
             assert!(s.iter().all(|x| x.abs() <= 1.0), "{name} clips");
             assert!(s.iter().any(|x| x.abs() > 0.1), "{name} is silent");
@@ -152,7 +171,7 @@ mod tests {
 
     #[test]
     fn one_shots_start_and_end_quietly() {
-        for s in [horn(), gunshot(), crash()] {
+        for s in [horn(), gunshot(), crash(), explosion()] {
             assert!(s[0].abs() < 0.05 && s[s.len() - 1].abs() < 0.05);
         }
     }

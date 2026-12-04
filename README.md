@@ -60,4 +60,6 @@ SINDICATE_DEMO=shoot SINDICATE_SHOT_AT=14 SINDICATE_SCREENSHOT=shot.png cargo ru
 SINDICATE_DEMO=sort SINDICATE_SHOT_AT=2 SINDICATE_SCREENSHOT=shot.png cargo run    # people around one building, to check occlusion
 SINDICATE_ZCHECK=1 SINDICATE_DEMO=sortall SINDICATE_SORT_RUN=1 cargo run   # crowd everywhere; logs anyone drawn over a building that should hide them
 SINDICATE_WINDOW=1280x1010 cargo run                                     # open a window of that size
+SINDICATE_DEMO=wreck SINDICATE_SHOT_AT=4.6 SINDICATE_SCREENSHOT=shot.png cargo run   # dents, smoke, a car burning and blowing up
+SINDICATE_DEMO=boxin cargo run                                           # sit in a car while wanted; the police box you in
 ```

@@ -217,6 +217,22 @@ pub fn wet_reflection(mirror: &StackImage, ground: Vec2, wet: impl Fn(Vec2) -> f
     out
 }
 
+/// A soft round puff of smoke, white so a sprite color can tint it.
+pub fn smoke_puff(radius: f32) -> Canvas {
+    let size = (radius * 2.0).ceil() as usize;
+    let mut canvas = Canvas::new(size, size);
+    for y in 0..size {
+        for x in 0..size {
+            let d = Vec2::new(x as f32 + 0.5, y as f32 + 0.5).distance(Vec2::splat(radius)) / radius;
+            let a = dither((1.0 - d).max(0.0).sqrt(), x, y, 3.0);
+            if a > 0.0 {
+                canvas.set(x, y, [255, 255, 255, (a * 255.0) as u8]);
+            }
+        }
+    }
+    canvas
+}
+
 /// A rain ripple: a thin squashed ring of `radius` screen pixels.
 pub fn ripple(radius: f32) -> Canvas {
     let w = (radius * 2.0).ceil() as usize + 2;

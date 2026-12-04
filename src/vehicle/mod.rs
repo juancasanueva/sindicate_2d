@@ -1,6 +1,7 @@
 //! Cars: components, spawning, physics systems and traffic.
 
 pub mod ai;
+pub mod damage;
 pub mod physics;
 
 use std::sync::Arc;
@@ -27,10 +28,17 @@ impl Plugin for VehiclePlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(CarArt::build())
             .init_resource::<BeamImage>()
+            .init_resource::<damage::DamageArt>()
             .add_message::<CarImpact>()
+            .add_message::<damage::Explosion>()
             .add_systems(Update, (player_drive_input, traffic_ai).in_set(GameSet::Ai))
-            .add_systems(Update, (drive_cars, damage_cars).chain().in_set(GameSet::Physics))
-            .add_systems(Update, (maintain_traffic, update_headlights, crash_sounds).in_set(GameSet::Rules));
+            .add_systems(Update, (drive_cars, (damage_cars, damage::dent_on_impact)).chain().in_set(GameSet::Physics))
+            .add_systems(Update, (maintain_traffic, update_headlights, crash_sounds).in_set(GameSet::Rules))
+            .add_systems(
+                Update,
+                (damage::ignite, damage::burn_down, damage::blast_cars, damage::clear_far_wrecks).chain().in_set(GameSet::Rules),
+            )
+            .add_systems(Update, (damage::smoke_and_fire, damage::animate_particles).in_set(GameSet::Present));
     }
 }
 
@@ -76,6 +84,8 @@ pub struct CarImpact {
     pub car: Entity,
     pub other: Option<Entity>,
     pub speed: f32,
+    /// World direction from the car towards what it hit.
+    pub toward: Vec2,
 }
 
 #[derive(Resource)]
@@ -260,10 +270,11 @@ fn drive_cars(
     for (entity, mut car, _, _) in &mut cars {
         let input = if car.health > 0.0 { car.input } else { CarInput { throttle: 0.0, ..car.input } };
         let mut state = physics::step(car.state, input, &car.spec, dt);
+        let toward = state.vel.try_normalize().unwrap_or(state.forward());
         let impact = physics::collide_with_walls(&mut state, &walls.0);
         car.state = state;
         if impact > 30.0 {
-            impacts.write(CarImpact { car: entity, other: None, speed: impact });
+            impacts.write(CarImpact { car: entity, other: None, speed: impact, toward });
         }
     }
 
@@ -277,8 +288,9 @@ fn drive_cars(
         a.state = sa;
         b.state = sb;
         if impact > 30.0 {
-            impacts.write(CarImpact { car: ea, other: Some(eb), speed: impact });
-            impacts.write(CarImpact { car: eb, other: Some(ea), speed: impact });
+            let toward = (b.state.pos - a.state.pos).normalize_or_zero();
+            impacts.write(CarImpact { car: ea, other: Some(eb), speed: impact, toward });
+            impacts.write(CarImpact { car: eb, other: Some(ea), speed: impact, toward: -toward });
         }
     }
 

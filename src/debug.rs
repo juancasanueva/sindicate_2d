@@ -8,6 +8,8 @@
 //! - `SINDICATE_DEMO=sortall` puts a person every 3 units along every sidewalk (`SINDICATE_SORT_RUN=1` makes them run).
 //! - `SINDICATE_ZCHECK=1` logs every sprite drawn over a building that should hide it.
 //! - `SINDICATE_DEMO=shoot` fires at the nearest bystander until the police turn up.
+//! - `SINDICATE_DEMO=wreck` damages the parked cars nearby: dents, smoke, and one that burns and blows up.
+//! - `SINDICATE_DEMO=boxin` sits in a car with heat up and waits for the police to box it in.
 
 use bevy::camera::RenderTarget;
 use bevy::prelude::*;
@@ -42,6 +44,12 @@ impl Plugin for DebugPlugin {
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("shoot") {
             app.add_systems(Update, demo_shoot.before(GameSet::Input));
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("wreck") {
+            app.add_systems(Update, demo_wreck.before(GameSet::Physics));
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("boxin") {
+            app.add_systems(Update, demo_box_in.before(GameSet::Input));
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("drive") {
             app.add_systems(Update, demo_drive.before(GameSet::Input));
@@ -109,6 +117,56 @@ fn demo_drive(
             keys.press(KeyCode::KeyA);
         }
     }
+}
+
+fn demo_wreck(
+    time: Res<Time>,
+    mut done: Local<bool>,
+    player: Single<&WorldPos, With<Player>>,
+    mut cars: Query<(Entity, &mut Car)>,
+    mut impacts: MessageWriter<crate::vehicle::CarImpact>,
+) {
+    if *done || time.elapsed_secs() < 0.5 {
+        return;
+    }
+    *done = true;
+    let mut near: Vec<_> = cars.iter_mut().collect();
+    near.sort_by(|a, b| a.1.state.pos.distance(player.0).total_cmp(&b.1.state.pos.distance(player.0)));
+    let mut near = near.into_iter();
+    if let Some((_, mut car)) = near.next() {
+        car.health = 25.0;
+    }
+    if let Some((_, mut car)) = near.next() {
+        car.health = 0.0;
+    }
+    for (entity, car) in near.take(3) {
+        let forward = car.state.forward();
+        for toward in [forward, Vec2::new(forward.y, -forward.x)] {
+            impacts.write(crate::vehicle::CarImpact { car: entity, other: None, speed: 140.0, toward });
+        }
+    }
+}
+
+fn demo_box_in(
+    time: Res<Time>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut entered: Local<bool>,
+    mut heat: ResMut<crate::crime::Heat>,
+    player: Single<&mut WorldPos, With<Player>>,
+    cars: Query<&WorldPos, (With<Car>, Without<Player>)>,
+) {
+    if !*entered && time.elapsed_secs() > 0.5 {
+        let mut pos = player.into_inner();
+        if let Some(car) = cars.iter().min_by(|a, b| a.0.distance(pos.0).total_cmp(&b.0.distance(pos.0))) {
+            pos.0 = car.0 + Vec2::new(0.0, -12.0);
+        }
+        keys.press(KeyCode::KeyE);
+        *entered = true;
+        return;
+    }
+    keys.release(KeyCode::KeyE);
+    // Wanted, but too few stars for the officers to get out and shoot.
+    heat.level = heat.level.max(1.5);
 }
 
 fn demo_shoot(

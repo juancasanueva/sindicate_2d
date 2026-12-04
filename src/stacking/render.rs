@@ -122,6 +122,18 @@ pub fn static_stack(images: &mut Assets<Image>, sheet: &SliceSheet, heading: f32
 
 /// A stack that turns with its `Heading`; `frames` are alternative sheets
 /// (for example flashing sirens) that share one size.
+impl DynamicStack {
+    pub fn frames(&self) -> &[Arc<SliceSheet>] {
+        &self.frames
+    }
+
+    /// Swaps the art (same size), for example for a dented car; redrawn next frame.
+    pub fn set_frames(&mut self, frames: Vec<Arc<SliceSheet>>) {
+        self.frames = frames;
+        self.drawn = (i32::MIN, usize::MAX);
+    }
+}
+
 pub fn dynamic_stack(
     images: &mut Assets<Image>,
     frames: Vec<Arc<SliceSheet>>,
