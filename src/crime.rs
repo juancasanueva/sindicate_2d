@@ -6,6 +6,7 @@ use crate::art::textures;
 use crate::city::layout::{BLOCK, Dir, GRID, ROAD_HALF, lane_point};
 use crate::game::{GameRng, GameSet, dt};
 use crate::hud::Toast;
+use crate::projection::z;
 use crate::jobs::Wallet;
 use crate::player::{ForceExit, Player};
 use crate::stacking::render::{DynamicStack, WorldPos};
@@ -172,7 +173,7 @@ fn dispatch_police(
         let car = spawn_car(&mut commands, &mut images, &art, &beam.0, CarKind::Police, 0, pos, heading);
         commands.entity(car).insert(PoliceDriver).with_child((
             Sprite::from_image(glow.0.clone()),
-            Transform::from_xyz(0.0, 0.0, -7.5),
+            Transform::from_xyz(0.0, 0.0, z::UNDER_OBJECTS + 0.1),
             SirenGlow,
         ));
         timer.0 = 1.5;

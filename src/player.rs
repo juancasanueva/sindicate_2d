@@ -10,6 +10,7 @@ use crate::city::{City, Walls};
 use crate::crime::Offense;
 use crate::game::{GameRng, GameSet, dt};
 use crate::hud::Toast;
+use crate::projection;
 use crate::stacking::render::{DynamicStack, Heading, WorldPos, dynamic_stack};
 use crate::stacking::sheet::SliceSheet;
 use crate::vehicle::physics::{CIRCLE_RADIUS, CarInput, circle_vs_rect};
@@ -93,11 +94,13 @@ fn walk(
     if player.driving.is_some() {
         return;
     }
+    // WASD is screen-relative: W walks up the screen, whatever way the streets run.
     let wish = Vec2::new(axis(&keys, KeyCode::KeyD, KeyCode::KeyA), axis(&keys, KeyCode::KeyW, KeyCode::KeyS));
     if wish != Vec2::ZERO {
         let speed = if keys.pressed(KeyCode::ShiftLeft) { JOG } else { WALK };
-        pos.0 += wish.normalize() * speed * dt(&time);
-        heading.0 = wish.to_angle();
+        let world = projection::from_camera(wish).normalize();
+        pos.0 += world * speed * dt(&time);
+        heading.0 = world.to_angle();
     }
     pos.0 = push_out(pos.0, &walls.0, cars.iter());
 }

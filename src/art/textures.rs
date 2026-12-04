@@ -7,7 +7,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 use crate::city::layout::{BLOCK, CityLayout, ROAD_HALF, SIDEWALK, city_size, nearest_line};
-use crate::projection::SQUASH;
+use crate::projection::{SQUASH, from_screen, to_camera, to_screen};
 use crate::stacking::sheet::Rgba;
 
 pub struct Canvas {
@@ -81,10 +81,11 @@ pub const GROUND_MARGIN: f32 = 140.0;
 /// Returns the canvas and the screen position of its bottom-left corner.
 pub fn ground(_layout: &CityLayout) -> (Canvas, Vec2) {
     let size = city_size();
-    let min = -GROUND_MARGIN;
-    let width = (size + 2.0 * GROUND_MARGIN) as usize;
-    let height = ((size + 2.0 * GROUND_MARGIN) * SQUASH).round() as usize;
-    let bottom = (min * SQUASH).round();
+    let (lo, hi) = (-GROUND_MARGIN, size + GROUND_MARGIN);
+    let corners = [Vec2::new(lo, lo), Vec2::new(hi, lo), Vec2::new(lo, hi), Vec2::new(hi, hi)].map(to_screen);
+    let min = corners.iter().copied().reduce(Vec2::min).unwrap();
+    let max = corners.iter().copied().reduce(Vec2::max).unwrap();
+    let (width, height) = ((max.x - min.x) as usize, (max.y - min.y) as usize);
     let mut canvas = Canvas::new(width, height);
 
     const ASPHALT: [u8; 3] = [33, 36, 50];
@@ -97,10 +98,10 @@ pub fn ground(_layout: &CityLayout) -> (Canvas, Vec2) {
     const STRIPE: [u8; 3] = [86, 90, 104];
 
     for row in 0..height {
-        let screen_y = bottom + (height - row) as f32 - 0.5;
-        let wy = screen_y / SQUASH;
+        let screen_y = max.y - row as f32 - 0.5;
         for col in 0..width {
-            let wx = min + col as f32 + 0.5;
+            let world = from_screen(Vec2::new(min.x + col as f32 + 0.5, screen_y));
+            let (wx, wy) = (world.x, world.y);
             let grain = ((hash(col as i32, row as i32, 7) - 0.5) * 6.0) as i32;
             let inside = (-ROAD_HALF..=size + ROAD_HALF).contains(&wx) && (-ROAD_HALF..=size + ROAD_HALF).contains(&wy);
             if !inside {
@@ -140,7 +141,7 @@ pub fn ground(_layout: &CityLayout) -> (Canvas, Vec2) {
             canvas.set(col, row, color);
         }
     }
-    (canvas, Vec2::new(min, bottom))
+    (canvas, min)
 }
 
 /// Dashed center line on a straight road (not inside an intersection).
@@ -255,17 +256,33 @@ pub fn arrow() -> Canvas {
     canvas
 }
 
-/// Corner brackets marking the drop-off spot (screen space, squashed).
-pub fn drop_marker(w: usize, h: usize) -> Canvas {
+/// A picture lying flat on the ground, `half` world units around its center:
+/// every screen pixel is mapped back to the ground and colored by `paint`.
+/// Returns the canvas; its center is the decal's ground point.
+pub fn ground_decal(half: f32, paint: impl Fn(Vec2) -> Option<Rgba>) -> Canvas {
+    let reach = to_camera(Vec2::splat(half)).abs().max(to_camera(Vec2::new(half, -half)).abs());
+    let (w, h) = ((reach.x * 2.0).ceil() as usize + 2, (reach.y * SQUASH * 2.0).ceil() as usize + 2);
     let mut canvas = Canvas::new(w, h);
-    let c = [255, 190, 80, 255];
-    let arm = 6;
-    for i in 0..arm {
-        for (x, y) in [(i, 0), (0, i), (w - 1 - i, 0), (w - 1, i), (i, h - 1), (0, h - 1 - i), (w - 1 - i, h - 1), (w - 1, h - 1 - i)] {
-            canvas.set(x, y, c);
+    for y in 0..h {
+        for x in 0..w {
+            let screen = Vec2::new(x as f32 + 0.5 - w as f32 / 2.0, h as f32 / 2.0 - y as f32 - 0.5);
+            if let Some(color) = paint(from_screen(screen)) {
+                canvas.set(x, y, color);
+            }
         }
     }
     canvas
+}
+
+/// Corner brackets on the ground marking the drop-off spot.
+pub fn drop_marker(half: f32) -> Canvas {
+    let arm = half * 0.4;
+    ground_decal(half, |p| {
+        let (ax, ay) = (p.x.abs(), p.y.abs());
+        let on_edge = |a: f32| a <= half && a >= half - 1.6;
+        let near_corner = ax >= half - arm && ay >= half - arm;
+        ((on_edge(ax) && ay <= half || on_edge(ay) && ax <= half) && near_corner).then_some([255, 190, 80, 255])
+    })
 }
 
 #[cfg(test)]
@@ -284,13 +301,29 @@ mod tests {
         let center = pool.px[(pool.h / 2) * pool.w + pool.w / 2][3];
         assert!(center > 0);
         assert_eq!(pool.px[0][3], 0);
-        assert_eq!(pool.h, 30);
+        assert_eq!(pool.h, (40.0 * SQUASH).ceil() as usize);
     }
 
     #[test]
     fn ground_covers_the_city_with_margin() {
         let (canvas, corner) = ground(&CityLayout::generate(1));
-        assert_eq!(canvas.w as f32, city_size() + 2.0 * GROUND_MARGIN);
-        assert!(corner.x < 0.0 && corner.y < 0.0);
+        // Each city corner, plus margin, lands inside the canvas.
+        let span = city_size() + 2.0 * GROUND_MARGIN;
+        assert!((canvas.w as f32 - span * std::f32::consts::SQRT_2).abs() <= 2.0);
+        for c in [Vec2::ZERO, Vec2::splat(city_size()), Vec2::new(0.0, city_size()), Vec2::new(city_size(), 0.0)] {
+            let s = to_screen(c) - corner;
+            assert!(s.x >= 0.0 && s.y >= 0.0 && s.x < canvas.w as f32 && s.y < canvas.h as f32, "{c} outside");
+        }
+    }
+
+    #[test]
+    fn drop_marker_lies_flat_as_a_diamond() {
+        let marker = drop_marker(18.0);
+        let opaque = |x: usize, y: usize| marker.px[y * marker.w + x][3] > 0;
+        // A world-aligned square turns into a diamond: its corners sit at the
+        // canvas edge midpoints, and the canvas corners stay clear.
+        assert!(!opaque(0, 0) && !opaque(marker.w - 1, marker.h - 1));
+        assert!((0..marker.h).any(|y| opaque(1, y) || opaque(0, y)), "left corner bracket missing");
+        assert!(marker.w > marker.h, "flattened by the camera tilt");
     }
 }

@@ -53,9 +53,7 @@ fn turn_key(heading: f32) -> i32 {
 }
 
 fn key_heading(key: i32) -> f32 {
-    // Inverse of screen_turn for the quantized turn.
-    let turn = (key as f32 * TURN_STEP_DEG).to_radians();
-    -turn - std::f32::consts::FRAC_PI_2
+    projection::heading_for_turn((key as f32 * TURN_STEP_DEG).to_radians())
 }
 
 /// Uploads a rasterized stack and returns the anchor that puts its ground
@@ -75,11 +73,42 @@ pub fn upload(images: &mut Assets<Image>, stack: &StackImage) -> (Handle<Image>,
     (images.add(image), anchor)
 }
 
-/// Bakes a stack that never turns into a plain sprite.
-pub fn static_stack(images: &mut Assets<Image>, sheet: &SliceSheet, heading: f32, pos: Vec2) -> impl Bundle + use<> {
+/// A stack drawn once, with where its pixels land relative to its ground point.
+pub struct Baked {
+    pub image: Handle<Image>,
+    pub anchor: Anchor,
+    pub size: Vec2,
+    /// Ground point inside the image, in pixels from the top-left corner.
+    pub origin: Vec2,
+}
+
+impl Baked {
+    /// Screen rectangle covered when the ground point sits at `screen`.
+    pub fn screen_rect(&self, screen: Vec2) -> Rect {
+        let top_left = Vec2::new(screen.x - self.origin.x, screen.y + self.origin.y);
+        Rect::from_corners(top_left, top_left + Vec2::new(self.size.x, -self.size.y))
+    }
+}
+
+pub fn bake(images: &mut Assets<Image>, sheet: &SliceSheet, heading: f32) -> Baked {
     let stack = rasterize_fit(sheet, stack_params(heading), Some(OUTLINE), Fit::Tight);
     let (image, anchor) = upload(images, &stack);
-    (WorldPos(pos), Depth::Sorted, Sprite::from_image(image), anchor, Transform::default())
+    Baked {
+        image,
+        anchor,
+        size: Vec2::new(stack.width as f32, stack.height as f32),
+        origin: Vec2::new(stack.origin.0 as f32, stack.origin.1 as f32),
+    }
+}
+
+/// A baked stack that never turns, as a plain sprite.
+pub fn static_sprite(baked: &Baked, pos: Vec2) -> impl Bundle + use<> {
+    (WorldPos(pos), Depth::Sorted, Sprite::from_image(baked.image.clone()), baked.anchor, Transform::default())
+}
+
+/// Bakes a stack that never turns into a plain sprite.
+pub fn static_stack(images: &mut Assets<Image>, sheet: &SliceSheet, heading: f32, pos: Vec2) -> impl Bundle + use<> {
+    static_sprite(&bake(images, sheet, heading), pos)
 }
 
 /// A stack that turns with its `Heading`; `frames` are alternative sheets
@@ -124,7 +153,7 @@ pub fn place_on_screen(mut objects: Query<(&WorldPos, &Depth, &mut Transform)>) 
     for (pos, depth, mut transform) in &mut objects {
         let screen = projection::to_screen(pos.0);
         let z = match depth {
-            Depth::Sorted => projection::depth(pos.0.y),
+            Depth::Sorted => projection::depth(pos.0),
             Depth::Fixed(z) => *z,
         };
         transform.translation = screen.extend(z);

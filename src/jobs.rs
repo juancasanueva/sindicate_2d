@@ -44,7 +44,7 @@ fn spawn_markers(mut commands: Commands, mut images: ResMut<Assets<Image>>, city
     commands.spawn((
         WorldPos(city.0.garage_drop),
         Depth::Fixed(z::DECAL),
-        Sprite::from_image(images.add(textures::drop_marker(40, 30).to_image())),
+        Sprite::from_image(images.add(textures::drop_marker(18.0).to_image())),
         Transform::default(),
         DropMarker,
     ));

@@ -16,7 +16,7 @@ use crate::city::Walls;
 use crate::city::layout::{BLOCK, Dir, GRID, ROAD_HALF, lane_point, on_grid};
 use crate::game::{GameRng, GameSet, dt};
 use crate::player::Player;
-use crate::projection::SQUASH;
+use crate::projection::{self, SQUASH, z};
 use crate::stacking::render::{Heading, WorldPos, dynamic_stack};
 use crate::stacking::sheet::SliceSheet;
 
@@ -152,7 +152,7 @@ pub fn spawn_car(
     // The pivot squashes the turned beam, like the stacks; children inherit the car's place.
     let pivot = commands
         .spawn((
-            Transform { translation: Vec3::new(0.0, 0.0, -7.6), scale: Vec3::new(1.0, SQUASH, 1.0), ..default() },
+            Transform { translation: Vec3::new(0.0, 0.0, z::UNDER_OBJECTS), scale: Vec3::new(1.0, SQUASH, 1.0), ..default() },
             Visibility::Hidden,
             ChildOf(car),
         ))
@@ -326,8 +326,10 @@ fn update_headlights(
             *visibility = if on { Visibility::Inherited } else { Visibility::Hidden };
         }
         if let Ok(mut transform) = beams.get_mut(lights.beam) {
-            transform.rotation = Quat::from_rotation_z(car.state.heading);
-            transform.translation = (car.state.forward() * 10.0).extend(0.0);
+            // The pivot squashes; the beam turns in the camera's frame before that.
+            let angle = projection::camera_angle(car.state.heading);
+            transform.rotation = Quat::from_rotation_z(angle);
+            transform.translation = (Vec2::from_angle(angle) * 10.0).extend(0.0);
         }
     }
 }

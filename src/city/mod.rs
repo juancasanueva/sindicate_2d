@@ -10,8 +10,8 @@ use crate::art::models;
 use crate::art::textures;
 use crate::game::{GameRng, GameSet};
 use crate::player::Player;
-use crate::projection::{self, SQUASH, z};
-use crate::stacking::render::{Depth, WorldPos, static_stack};
+use crate::projection::{self, z};
+use crate::stacking::render::{Depth, WorldPos, bake, static_sprite, static_stack};
 use crate::util::rng::Rng;
 use crate::vehicle::{BeamImage, CarArt, spawn_civilian};
 
@@ -29,7 +29,7 @@ pub struct Walls(pub Vec<Rect>);
 #[derive(Component)]
 pub struct Building {
     screen_rect: Rect,
-    ground_y: f32,
+    depth: f32,
 }
 
 pub struct CityPlugin;
@@ -61,21 +61,16 @@ fn spawn_city(
         Transform::from_xyz(corner.x, corner.y, z::GROUND),
     ));
 
-    // Facing south (towards the camera) means no turn at all.
-    let facing_camera = -std::f32::consts::FRAC_PI_2;
+    // Models face +y in their sheets; facing south keeps them aligned with the street grid.
+    let facing_south = -std::f32::consts::FRAC_PI_2;
     let mut spots: Vec<(Rect, usize, u64)> = layout.buildings.iter().map(|b| (b.rect, b.floors, b.seed)).collect();
     spots.push((layout.garage_rect, 2, 7));
     for (rect, floors, seed) in spots {
         let model = models::building(rect.width() as usize, rect.height() as usize, floors, &mut Rng::new(seed));
-        let height = model.h as f32;
         let center = rect.center();
-        let screen = projection::to_screen(center);
-        let half = Vec2::new(rect.width() / 2.0 + 1.0, rect.height() * SQUASH / 2.0 + 1.0);
-        let screen_rect = Rect::from_corners(screen - half, screen + Vec2::new(half.x, half.y + height));
-        commands.spawn((
-            static_stack(&mut images, &model.to_slice_sheet(), facing_camera, center),
-            Building { screen_rect, ground_y: center.y },
-        ));
+        let baked = bake(&mut images, &model.to_slice_sheet(), facing_south);
+        let screen_rect = baked.screen_rect(projection::to_screen(center));
+        commands.spawn((static_sprite(&baked, center), Building { screen_rect, depth: projection::depth(center) }));
     }
 
     let lamp = models::street_lamp().to_slice_sheet();
@@ -101,8 +96,9 @@ fn spawn_city(
 
 fn fade_occluding_buildings(player: Single<&WorldPos, With<Player>>, mut buildings: Query<(&Building, &mut Sprite)>) {
     let screen = projection::to_screen(player.0);
+    let behind = projection::depth(player.0);
     for (building, mut sprite) in &mut buildings {
-        let hidden = player.0.y > building.ground_y && building.screen_rect.contains(screen);
+        let hidden = behind < building.depth && building.screen_rect.contains(screen);
         sprite.color = Color::srgba(1.0, 1.0, 1.0, if hidden { 0.35 } else { 1.0 });
     }
 }
