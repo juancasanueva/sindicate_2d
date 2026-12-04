@@ -65,7 +65,7 @@ struct SirenGlowImage(Handle<Image>);
 impl FromWorld for SirenGlowImage {
     fn from_world(world: &mut World) -> Self {
         let mut images = world.resource_mut::<Assets<Image>>();
-        Self(images.add(textures::light_pool(26.0, [255, 255, 255], 0.5).to_image()))
+        Self(images.add(textures::light_pool(26.0 * crate::projection::PPU, [255, 255, 255], 0.5).to_image()))
     }
 }
 

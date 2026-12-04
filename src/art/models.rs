@@ -1,5 +1,6 @@
-//! Procedural voxel art. Every model faces +y (the last row), so the turn math
-//! in the rasterizer applies to all of them.
+//! Procedural voxel art at two voxels per world unit (`projection::PPU`).
+//! Every model faces +y (the last row), so the turn math in the rasterizer
+//! applies to all of them.
 
 use crate::stacking::sheet::{Voxel, VoxelModel};
 use crate::util::rng::Rng;
@@ -9,21 +10,38 @@ pub mod palette {
 
     pub const OUTLINE: Rgba = [10, 10, 22, 255];
 
-    pub const TIRE: Voxel = Voxel::solid(22, 22, 28);
-    pub const GLASS: Voxel = Voxel::solid(40, 62, 92);
+    pub const TIRE: Voxel = Voxel::solid(20, 20, 26);
+    pub const HUB: Voxel = Voxel::solid(120, 126, 140);
+    pub const GLASS: Voxel = Voxel::solid(38, 58, 88);
+    pub const GLASS_SHINE: Voxel = Voxel::solid(90, 120, 160);
     pub const CHROME: Voxel = Voxel::solid(150, 160, 175);
+    pub const GRILLE: Voxel = Voxel::solid(30, 32, 40);
     pub const HEADLIGHT: Voxel = Voxel::glow(255, 244, 200);
     pub const TAILLIGHT: Voxel = Voxel::glow(230, 40, 50);
     pub const SIREN_RED: Voxel = Voxel::glow(255, 40, 60);
     pub const SIREN_BLUE: Voxel = Voxel::glow(50, 120, 255);
+    pub const TAXI_SIGN: Voxel = Voxel::glow(255, 220, 130);
+    pub const POLICE_BLACK: Voxel = Voxel::solid(30, 34, 48);
+    pub const POLICE_WHITE: Voxel = Voxel::solid(214, 218, 226);
+    pub const TAXI_YELLOW: Voxel = Voxel::solid(222, 170, 40);
 
     pub const SKIN: [Voxel; 3] = [
         Voxel::solid(224, 172, 130),
         Voxel::solid(160, 110, 75),
         Voxel::solid(100, 66, 46),
     ];
-    pub const PANTS: Voxel = Voxel::solid(36, 38, 52);
-    pub const HAIR: Voxel = Voxel::solid(28, 22, 20);
+    pub const HAIR: [Voxel; 3] = [Voxel::solid(28, 22, 20), Voxel::solid(90, 60, 30), Voxel::solid(160, 150, 140)];
+    pub const PANTS: [Voxel; 3] = [Voxel::solid(36, 38, 52), Voxel::solid(60, 60, 66), Voxel::solid(70, 56, 40)];
+    pub const SHOES: Voxel = Voxel::solid(18, 18, 22);
+    pub const SHIRTS: [Voxel; 6] = [
+        Voxel::solid(60, 90, 140),
+        Voxel::solid(160, 150, 120),
+        Voxel::solid(60, 110, 70),
+        Voxel::solid(120, 120, 130),
+        Voxel::solid(150, 70, 60),
+        Voxel::solid(200, 190, 170),
+    ];
+    pub const POLICE_SHIRT: Voxel = Voxel::solid(40, 50, 90);
 
     /// Muted night paint jobs for civilian cars.
     pub const CAR_PAINT: [Voxel; 7] = [
@@ -33,7 +51,7 @@ pub mod palette {
         Voxel::solid(112, 116, 128),
         Voxel::solid(36, 48, 96),
         Voxel::solid(196, 180, 140),
-        Voxel::solid(200, 150, 40),
+        Voxel::solid(70, 40, 80),
     ];
 
     pub const WALLS: [Voxel; 5] = [
@@ -59,82 +77,261 @@ pub mod palette {
 
     pub const POLE: Voxel = Voxel::solid(56, 60, 70);
     pub const LAMP: Voxel = Voxel::glow(255, 196, 110);
+    pub const SIGNAL_OFF: Voxel = Voxel::solid(40, 40, 44);
+    pub const SIGNAL: [Voxel; 3] = [Voxel::glow(80, 255, 140), Voxel::glow(255, 200, 40), Voxel::glow(255, 50, 50)];
+    pub const PALM_TRUNK: Voxel = Voxel::solid(110, 84, 60);
+    pub const PALM_RING: Voxel = Voxel::solid(80, 60, 44);
+    pub const PALM_LEAF: Voxel = Voxel::solid(50, 96, 60);
+    pub const PALM_LEAF_DARK: Voxel = Voxel::solid(34, 70, 46);
 }
 
-pub const CAR_W: usize = 12;
-pub const CAR_D: usize = 22;
+/// Car footprint in voxels (12 x 22 world units).
+pub const CAR_W: usize = 24;
+pub const CAR_D: usize = 44;
+const CAR_H: usize = 18;
 
-/// A small sedan, 12 x 22 px footprint, 9 slices.
-pub fn car(paint: Voxel, police: bool) -> VoxelModel {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Body {
+    Sedan,
+    Van,
+    Taxi,
+    Police,
+}
+
+/// A car facing +y. All bodies share one footprint so collisions agree.
+pub fn car(body: Body, paint: Voxel) -> VoxelModel {
     use palette::*;
-    let mut m = VoxelModel::new(CAR_W, CAR_D, 9);
+    let mut m = VoxelModel::new(CAR_W, CAR_D, CAR_H);
     let (w, d) = (CAR_W as i32, CAR_D as i32);
+    let (paint, doors) = match body {
+        Body::Police => (POLICE_BLACK, POLICE_WHITE),
+        Body::Taxi => (TAXI_YELLOW, TAXI_YELLOW),
+        _ => (paint, paint),
+    };
 
-    // Wheels poke out of the body at both axles.
-    for y0 in [3, d - 7] {
-        m.fill(0, 1, y0, y0 + 3, 0, 2, TIRE);
-        m.fill(w - 2, w - 1, y0, y0 + 3, 0, 2, TIRE);
+    // Wheels with hub caps on the outside face.
+    for y0 in [6, d - 14] {
+        for x0 in [0, w - 4] {
+            m.fill(x0, x0 + 3, y0, y0 + 7, 0, 5, TIRE);
+            let hub_x = if x0 == 0 { 0 } else { w - 1 };
+            m.fill(hub_x, hub_x, y0 + 2, y0 + 5, 2, 3, HUB);
+        }
     }
-    // Lower body.
-    m.fill(1, w - 2, 0, d - 1, 1, 4, paint);
-    m.fill(1, w - 2, 0, 0, 1, 1, CHROME);
-    m.fill(1, w - 2, d - 1, d - 1, 1, 1, CHROME);
-    // Lights: front faces +y.
-    m.fill(2, 3, d - 1, d - 1, 3, 3, HEADLIGHT);
-    m.fill(w - 4, w - 3, d - 1, d - 1, 3, 3, HEADLIGHT);
-    m.fill(2, 3, 0, 0, 3, 3, TAILLIGHT);
-    m.fill(w - 4, w - 3, 0, 0, 3, 3, TAILLIGHT);
-    // Cabin: glass ring with a painted roof.
-    m.fill(2, w - 3, 5, d - 6, 5, 6, GLASS);
-    m.fill(3, w - 4, 7, d - 8, 5, 6, paint);
-    m.fill(2, w - 3, 6, d - 7, 7, 7, paint);
+    // Lower body, doors and bumpers.
+    m.fill(2, w - 3, 1, d - 2, 2, 8, paint);
+    m.fill(2, w - 3, 15, d - 16, 3, 8, doors);
+    m.fill(3, w - 4, 0, 0, 2, 4, CHROME);
+    m.fill(3, w - 4, d - 1, d - 1, 2, 4, CHROME);
+    for x in [2, w - 3] {
+        m.fill(x, x, d / 2 - 1, d / 2 - 1, 3, 8, Voxel::solid(20, 20, 26));
+    }
+    // Front: grille and headlights. Rear: tail lights.
+    m.fill(8, w - 9, d - 2, d - 2, 4, 6, GRILLE);
+    m.fill(3, 6, d - 2, d - 2, 6, 7, HEADLIGHT);
+    m.fill(w - 7, w - 4, d - 2, d - 2, 6, 7, HEADLIGHT);
+    m.fill(3, 6, 1, 1, 6, 7, TAILLIGHT);
+    m.fill(w - 7, w - 4, 1, 1, 6, 7, TAILLIGHT);
+    // Side mirrors.
+    m.set(1, d - 15, 9, Some(paint));
+    m.set(w - 2, d - 15, 9, Some(paint));
 
-    if police {
-        let white = Voxel::solid(220, 222, 228);
-        m.fill(2, w - 3, 8, d - 9, 7, 7, white);
-        m.fill(1, w - 2, 8, d - 9, 3, 4, white);
-        m.fill(3, 5, 10, 11, 8, 8, SIREN_RED);
-        m.fill(6, 8, 10, 11, 8, 8, SIREN_BLUE);
+    match body {
+        Body::Van => {
+            // Tall box with a short nose.
+            m.fill(2, w - 3, 1, d - 9, 9, 16, paint);
+            m.fill(2, w - 3, d - 12, d - 9, 10, 14, GLASS);
+            m.fill(3, w - 4, d - 11, d - 9, 11, 11, GLASS_SHINE);
+            m.fill(2, 2, 14, d - 14, 11, 13, GLASS);
+            m.fill(w - 3, w - 3, 14, d - 14, 11, 13, GLASS);
+            m.fill(3, w - 4, 2, d - 10, 17, 17, paint);
+        }
+        _ => {
+            // Hood and trunk, cabin with glass all round, roof.
+            m.fill(2, w - 3, d - 13, d - 2, 9, 9, paint);
+            m.fill(2, w - 3, 1, 9, 9, 9, paint);
+            m.fill(3, w - 4, 10, d - 14, 9, 13, GLASS);
+            m.fill(4, w - 5, 12, d - 16, 9, 13, paint);
+            m.fill(4, w - 5, d - 16, d - 14, 12, 13, GLASS_SHINE);
+            m.fill(4, w - 5, 12, d - 17, 14, 14, paint);
+        }
+    }
+    match body {
+        Body::Taxi => {
+            m.fill(9, w - 10, 18, 21, 15, 16, TAXI_SIGN);
+        }
+        Body::Police => {
+            m.fill(4, w - 5, 12, d - 17, 14, 14, POLICE_WHITE);
+            m.fill(5, w / 2 - 1, 19, 21, 15, 15, SIREN_RED);
+            m.fill(w / 2, w - 6, 19, 21, 15, 15, SIREN_BLUE);
+        }
+        _ => {}
     }
     m
 }
 
-/// A pedestrian, 5 x 4 px footprint, 12 slices.
-pub fn person(shirt: Voxel, skin: Voxel) -> VoxelModel {
+/// Person footprint in voxels. Standing and lying poses share it so they can
+/// be frames of one stack.
+const PERSON_W: usize = 12;
+const PERSON_D: usize = 28;
+const PERSON_H: usize = 26;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    pub shirt: Voxel,
+    pub pants: Voxel,
+    pub skin: Voxel,
+    pub hair: Voxel,
+}
+
+impl Look {
+    pub fn random(rng: &mut Rng) -> Self {
+        use palette::*;
+        Self { shirt: *rng.pick(&SHIRTS), pants: *rng.pick(&PANTS), skin: *rng.pick(&SKIN), hair: *rng.pick(&HAIR) }
+    }
+
+    pub fn police() -> Self {
+        use palette::*;
+        Self { shirt: POLICE_SHIRT, pants: POLICE_SHIRT, skin: SKIN[1], hair: HAIR[0] }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pose {
+    Stand,
+    /// Walk cycle frames, left leg forward / right leg forward.
+    StepLeft,
+    StepRight,
+    /// Knocked down, lying on the ground.
+    Down,
+}
+
+/// Frame order used by every person stack.
+pub const PERSON_POSES: [Pose; 4] = [Pose::Stand, Pose::StepLeft, Pose::StepRight, Pose::Down];
+
+pub fn person(look: Look, pose: Pose) -> VoxelModel {
     use palette::*;
-    let mut m = VoxelModel::new(5, 4, 12);
-    m.fill(1, 1, 1, 2, 0, 4, PANTS);
-    m.fill(3, 3, 1, 2, 0, 4, PANTS);
-    m.fill(1, 3, 1, 2, 5, 8, shirt);
-    m.fill(0, 0, 1, 2, 5, 7, shirt);
-    m.fill(4, 4, 1, 2, 5, 7, shirt);
-    m.fill(0, 0, 1, 2, 4, 4, skin);
-    m.fill(4, 4, 1, 2, 4, 4, skin);
-    m.fill(2, 2, 1, 2, 9, 9, skin);
-    m.fill(1, 3, 1, 3, 10, 10, skin);
-    m.fill(1, 3, 0, 2, 11, 11, HAIR);
-    m.fill(1, 3, 0, 0, 10, 10, HAIR);
+    let mut m = VoxelModel::new(PERSON_W, PERSON_D, PERSON_H);
+    let cy = PERSON_D as i32 / 2;
+    if pose == Pose::Down {
+        // Lying on the back along y, head at the front.
+        m.fill(3, 8, cy - 12, cy - 3, 0, 2, look.pants);
+        m.fill(3, 4, cy - 13, cy - 12, 0, 2, SHOES);
+        m.fill(7, 8, cy - 13, cy - 12, 0, 2, SHOES);
+        m.fill(2, 9, cy - 2, cy + 6, 0, 3, look.shirt);
+        m.fill(0, 1, cy - 1, cy + 5, 0, 1, look.shirt);
+        m.fill(10, 11, cy - 1, cy + 5, 0, 1, look.shirt);
+        m.fill(4, 7, cy + 7, cy + 11, 0, 3, look.skin);
+        m.fill(4, 7, cy + 11, cy + 11, 0, 3, look.hair);
+        return m;
+    }
+    let (left, right) = match pose {
+        Pose::StepLeft => (2, -2),
+        Pose::StepRight => (-2, 2),
+        _ => (0, 0),
+    };
+    // Legs and shoes (stride along y), body, swinging arms, head.
+    for (x0, stride) in [(3, left), (7, right)] {
+        m.fill(x0, x0 + 1, cy - 1 + stride, cy + stride, 2, 10, look.pants);
+        m.fill(x0, x0 + 1, cy - 1 + stride, cy + 1 + stride, 0, 1, SHOES);
+    }
+    m.fill(2, 9, cy - 2, cy + 1, 11, 19, look.shirt);
+    for (x0, swing) in [(0, right), (10, left)] {
+        m.fill(x0, x0 + 1, cy - 1 + swing / 2, cy + swing / 2, 12, 18, look.shirt);
+        m.fill(x0, x0 + 1, cy - 1 + swing / 2, cy + swing / 2, 11, 11, look.skin);
+    }
+    m.fill(5, 6, cy - 1, cy, 20, 20, look.skin);
+    m.fill(4, 7, cy - 2, cy + 1, 21, 24, look.skin);
+    m.fill(4, 7, cy - 2, cy - 2, 21, 25, look.hair);
+    m.fill(4, 7, cy - 2, cy + 1, 25, 25, look.hair);
     m
 }
 
 /// A street lamp whose arm reaches towards +y.
 pub fn street_lamp() -> VoxelModel {
     use palette::*;
-    let mut m = VoxelModel::new(3, 7, 24);
-    m.fill(1, 1, 1, 1, 0, 21, POLE);
-    m.fill(0, 2, 0, 2, 0, 1, POLE);
-    m.fill(1, 1, 1, 5, 22, 22, POLE);
-    m.fill(0, 2, 4, 6, 21, 21, LAMP);
-    m.fill(0, 2, 4, 6, 22, 22, POLE);
+    let mut m = VoxelModel::new(6, 16, 48);
+    m.fill(2, 3, 2, 3, 0, 43, POLE);
+    m.fill(1, 4, 1, 4, 0, 3, POLE);
+    m.fill(2, 3, 2, 12, 44, 45, POLE);
+    m.fill(1, 4, 9, 14, 43, 43, LAMP);
+    m.fill(1, 4, 9, 14, 44, 46, POLE);
+    m
+}
+
+/// A traffic signal on a pole; the arm reaches +x over the road and the lamp
+/// box faces both ways along y. `lit` picks green, yellow or red.
+pub fn traffic_signal(lit: usize) -> VoxelModel {
+    use palette::*;
+    let mut m = VoxelModel::new(28, 6, 40);
+    m.fill(1, 2, 2, 3, 0, 36, POLE);
+    m.fill(1, 26, 2, 3, 35, 36, POLE);
+    m.fill(21, 24, 1, 4, 26, 37, SIGNAL_OFF);
+    for (i, z) in [(0, 27), (1, 30), (2, 33)] {
+        let lamp = if i == lit { SIGNAL[i] } else { SIGNAL_OFF };
+        m.fill(22, 23, 0, 0, z, z + 1, lamp);
+        m.fill(22, 23, 5, 5, z, z + 1, lamp);
+    }
+    m
+}
+
+/// A leaning palm tree.
+pub fn palm(rng: &mut Rng) -> VoxelModel {
+    use palette::*;
+    let height = rng.range_i32(50, 62);
+    let lean = rng.range_f32(-0.12, 0.12);
+    let mut m = VoxelModel::new(40, 40, height as usize + 6);
+    let c = 20.0;
+    let mut top = (c, c);
+    for z in 0..height {
+        let x = c + lean * z as f32;
+        let ring = if z % 5 == 0 { PALM_RING } else { PALM_TRUNK };
+        m.fill(x as i32 - 1, x as i32 + 1, c as i32 - 1, c as i32 + 1, z, z, ring);
+        top = (x, c);
+    }
+    let spin = rng.range_f32(0.0, 1.0);
+    for k in 0..9 {
+        let angle = (k as f32 + spin) * std::f32::consts::TAU / 9.0;
+        let dir = (angle.cos(), angle.sin());
+        let leaf = if k % 2 == 0 { PALM_LEAF } else { PALM_LEAF_DARK };
+        for r in 0..17 {
+            let r = r as f32;
+            let x = top.0 + dir.0 * r;
+            let y = top.1 + dir.1 * r;
+            let z = height as f32 + 3.0 - r * r / 40.0;
+            m.fill(x as i32, x as i32 + 1, y as i32, y as i32 + 1, z as i32, z as i32, leaf);
+        }
+    }
+    m.fill(top.0 as i32 - 1, top.0 as i32 + 1, 19, 21, height, height + 2, PALM_LEAF_DARK);
+    m
+}
+
+pub fn trash_bin() -> VoxelModel {
+    let mut m = VoxelModel::new(6, 6, 11);
+    m.fill(0, 5, 0, 5, 0, 9, Voxel::solid(40, 70, 56));
+    m.fill(0, 5, 0, 5, 10, 10, Voxel::solid(30, 52, 42));
+    m
+}
+
+pub fn hydrant() -> VoxelModel {
+    let mut m = VoxelModel::new(4, 4, 9);
+    m.fill(0, 3, 0, 3, 0, 6, Voxel::solid(170, 40, 40));
+    m.fill(1, 2, 1, 2, 7, 8, Voxel::solid(190, 60, 50));
+    m
+}
+
+pub fn news_box() -> VoxelModel {
+    let mut m = VoxelModel::new(6, 5, 11);
+    m.fill(0, 5, 0, 4, 0, 10, Voxel::solid(40, 70, 140));
+    m.fill(1, 4, 4, 4, 6, 8, Voxel::solid(200, 200, 190));
     m
 }
 
 /// A box building with lit windows on every wall, a roof parapet, rooftop
-/// clutter and sometimes a neon strip on the street side (+y).
+/// clutter, and on the street side (+y) sometimes a neon strip.
 pub fn building(w: usize, d: usize, floors: usize, rng: &mut Rng) -> VoxelModel {
     use palette::*;
-    const FLOOR: usize = 4;
-    let h = floors * FLOOR + 3;
+    const FLOOR: usize = 8;
+    let h = floors * FLOOR + 5;
     let mut m = VoxelModel::new(w, d, h);
     let (wi, di) = (w as i32, d as i32);
     let wall = *rng.pick(&WALLS);
@@ -142,68 +339,51 @@ pub fn building(w: usize, d: usize, floors: usize, rng: &mut Rng) -> VoxelModel 
     let window_color = *rng.pick(&WINDOW_LIT);
     let top = (floors * FLOOR) as i32;
 
-    // Solid core keeps the roof opaque; the facade gets painted over it.
+    // Solid core: at squash 0.6 a slice shows a band almost two voxels deep,
+    // so a thin shell would show holes once turned.
     m.fill(0, wi - 1, 0, di - 1, 0, top - 1, wall);
-
     for floor in 0..floors {
         let z0 = (floor * FLOOR) as i32;
-        for z in z0 + 1..=z0 + 2 {
-            paint_windows(&mut m, wi, di, z, |rng_lit| {
-                if rng_lit { window_color } else { WINDOW_DARK }
-            }, rng, lit_share);
+        let lit = |rng: &mut Rng| if rng.chance(lit_share) { window_color } else { WINDOW_DARK };
+        // Windows 3 wide, 4 tall, 2 px piers, painted 2 deep; one pane decision per window.
+        let mut x = 2;
+        while x + 3 < wi - 1 {
+            let (south, north) = (lit(rng), lit(rng));
+            m.fill(x, x + 2, di - 2, di - 1, z0 + 2, z0 + 5, south);
+            m.fill(x, x + 2, 0, 1, z0 + 2, z0 + 5, north);
+            x += 5;
+        }
+        let mut y = 2;
+        while y + 3 < di - 1 {
+            let (west, east) = (lit(rng), lit(rng));
+            m.fill(0, 1, y, y + 2, z0 + 2, z0 + 5, west);
+            m.fill(wi - 2, wi - 1, y, y + 2, z0 + 2, z0 + 5, east);
+            y += 5;
         }
     }
 
     if rng.chance(0.55) {
         let neon = *rng.pick(&NEON);
-        let x0 = rng.range_i32(2, (wi / 3).max(2));
-        let x1 = (wi - 1 - rng.range_i32(2, (wi / 3).max(2))).max(x0);
-        m.fill(x0, x1, di - 1, di - 1, 2, 3, neon);
+        let x0 = rng.range_i32(4, (wi / 3).max(4));
+        let x1 = (wi - 1 - rng.range_i32(4, (wi / 3).max(4))).max(x0);
+        m.fill(x0, x1, di - 2, di - 1, 6, 7, neon);
     }
 
-    // Roof slab, parapet ring, clutter.
     m.fill(0, wi - 1, 0, di - 1, top, top, ROOF);
-    for x in 0..wi {
-        m.set(x, 0, top + 1, Some(wall));
-        m.set(x, di - 1, top + 1, Some(wall));
-    }
-    for y in 0..di {
-        m.set(0, y, top + 1, Some(wall));
-        m.set(wi - 1, y, top + 1, Some(wall));
+    for z in top + 1..=top + 2 {
+        m.fill(0, wi - 1, 0, 0, z, z, wall);
+        m.fill(0, wi - 1, di - 1, di - 1, z, z, wall);
+        m.fill(0, 0, 0, di - 1, z, z, wall);
+        m.fill(wi - 1, wi - 1, 0, di - 1, z, z, wall);
     }
     for _ in 0..rng.range_i32(1, 4) {
-        let bw = rng.range_i32(3, 7);
-        let bd = rng.range_i32(3, 7);
-        let x = rng.range_i32(2, (wi - bw - 2).max(2));
-        let y = rng.range_i32(2, (di - bd - 2).max(2));
-        m.fill(x, x + bw - 1, y, y + bd - 1, top + 1, top + 2, ROOF_DETAIL);
+        let bw = rng.range_i32(6, 14);
+        let bd = rng.range_i32(6, 14);
+        let x = rng.range_i32(4, (wi - bw - 4).max(4));
+        let y = rng.range_i32(4, (di - bd - 4).max(4));
+        m.fill(x, x + bw - 1, y, y + bd - 1, top + 1, top + 4, ROOF_DETAIL);
     }
     m
-}
-
-/// Windows two pixels wide with a one pixel pier, on all four walls of layer `z`.
-fn paint_windows(
-    m: &mut VoxelModel,
-    w: i32,
-    d: i32,
-    z: i32,
-    window: impl Fn(bool) -> Voxel,
-    rng: &mut Rng,
-    lit_share: f32,
-) {
-    let mut column = |x: i32, y: i32, slot: i32, rng: &mut Rng| {
-        if slot % 3 != 0 {
-            m.set(x, y, z, Some(window(rng.chance(lit_share))));
-        }
-    };
-    for x in 1..w - 1 {
-        column(x, 0, x, rng);
-        column(x, d - 1, x, rng);
-    }
-    for y in 1..d - 1 {
-        column(0, y, y, rng);
-        column(w - 1, y, y, rng);
-    }
 }
 
 #[cfg(test)]
@@ -211,17 +391,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn models_have_the_documented_sizes() {
-        let car = car(palette::CAR_PAINT[0], false);
-        assert_eq!((car.w, car.d, car.h), (CAR_W, CAR_D, 9));
-        let building = building(40, 36, 5, &mut Rng::new(3));
-        assert_eq!((building.w, building.d, building.h), (40, 36, 23));
+    fn cars_share_one_footprint() {
+        for body in [Body::Sedan, Body::Van, Body::Taxi, Body::Police] {
+            let car = car(body, palette::CAR_PAINT[0]);
+            assert_eq!((car.w, car.d, car.h), (CAR_W, CAR_D, CAR_H), "{body:?}");
+        }
     }
 
     #[test]
     fn car_headlights_are_at_the_front() {
-        let car = car(palette::CAR_PAINT[0], false);
-        assert_eq!(car.get(2, CAR_D - 1, 3), Some(palette::HEADLIGHT));
-        assert_eq!(car.get(2, 0, 3), Some(palette::TAILLIGHT));
+        let car = car(Body::Sedan, palette::CAR_PAINT[0]);
+        assert_eq!(car.get(3, CAR_D - 2, 6), Some(palette::HEADLIGHT));
+        assert_eq!(car.get(3, 1, 6), Some(palette::TAILLIGHT));
+    }
+
+    #[test]
+    fn person_poses_share_one_size_and_differ() {
+        let look = Look::random(&mut Rng::new(1));
+        let poses: Vec<_> = PERSON_POSES.iter().map(|&p| person(look, p).to_slice_sheet()).collect();
+        assert!(poses.iter().all(|s| (s.w, s.h, s.count) == (poses[0].w, poses[0].h, poses[0].count)));
+        assert_ne!(poses[0], poses[1]);
+        assert_ne!(poses[1], poses[2]);
+        assert_ne!(poses[0], poses[3]);
+    }
+
+    #[test]
+    fn signal_frames_light_one_lamp_each() {
+        for lit in 0..3 {
+            let lamps = palette::SIGNAL.iter().filter(|&&s| traffic_signal(lit).get(22, 0, [27, 30, 33][lit]) == Some(s)).count();
+            assert_eq!(lamps, 1);
+        }
+    }
+
+    #[test]
+    fn building_height_follows_floors() {
+        let building = building(80, 72, 5, &mut Rng::new(3));
+        assert_eq!((building.w, building.d, building.h), (80, 72, 45));
     }
 }

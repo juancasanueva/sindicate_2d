@@ -99,6 +99,56 @@ pub struct LampSpot {
     pub facing: Dir,
 }
 
+/// One full signal cycle in seconds: north/south green, yellow, then east/west.
+pub const SIGNAL_CYCLE: f32 = 16.0;
+const GREEN: f32 = 6.5;
+const YELLOW: f32 = 1.5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Light {
+    Green = 0,
+    Yellow = 1,
+    Red = 2,
+}
+
+/// The light shown to traffic on one axis at `t` seconds into the cycle.
+pub fn signal_light(vertical: bool, t: f32) -> Light {
+    let half = SIGNAL_CYCLE / 2.0;
+    let local = if vertical { t } else { (t + half) % SIGNAL_CYCLE };
+    if local < GREEN {
+        Light::Green
+    } else if local < GREEN + YELLOW {
+        Light::Yellow
+    } else {
+        Light::Red
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropKind {
+    Palm,
+    Bin,
+    Hydrant,
+    NewsBox,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PropSpot {
+    pub kind: PropKind,
+    pub pos: Vec2,
+    pub seed: u64,
+}
+
+/// A traffic signal on an intersection corner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignalSpot {
+    pub pos: Vec2,
+    /// Heading of the model; its arm reaches to the model's right, over the road.
+    pub heading: f32,
+    /// Controls north/south traffic (else east/west).
+    pub vertical: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParkingSpot {
     pub pos: Vec2,
@@ -109,6 +159,8 @@ pub struct ParkingSpot {
 pub struct CityLayout {
     pub buildings: Vec<BuildingSpot>,
     pub lamps: Vec<LampSpot>,
+    pub props: Vec<PropSpot>,
+    pub signals: Vec<SignalSpot>,
     pub parking: Vec<ParkingSpot>,
     /// Where stolen cars are dropped off (on the road, in front of the garage).
     pub garage_drop: Vec2,
@@ -122,6 +174,10 @@ impl CityLayout {
     /// Every rectangle cars and people collide with.
     pub fn walls(&self) -> Vec<Rect> {
         let mut walls: Vec<Rect> = self.buildings.iter().map(|b| b.rect).collect();
+        let post = |p: Vec2, half: f32| Rect::from_center_half_size(p, Vec2::splat(half));
+        walls.extend(self.lamps.iter().map(|l| post(l.pos, 1.5)));
+        walls.extend(self.signals.iter().map(|s| post(s.pos, 1.5)));
+        walls.extend(self.props.iter().map(|p| post(p.pos, if p.kind == PropKind::Palm { 2.0 } else { 1.5 })));
         walls.push(self.garage_rect);
         walls.extend(self.bounds);
         walls
@@ -162,6 +218,8 @@ impl CityLayout {
         }
 
         let lamps = lamps_along_roads();
+        let props = props_along_roads(&mut rng);
+        let signals = signals_at_intersections();
         parking.extend(curb_parking(&mut rng));
 
         let garage_center_x = garage_rect.center().x;
@@ -178,7 +236,7 @@ impl CityLayout {
             Rect::new(-thick, size + edge, size + thick, size + edge + thick),
         ];
 
-        Self { buildings, lamps, parking, garage_drop, garage_rect, player_start, bounds }
+        Self { buildings, lamps, props, signals, parking, garage_drop, garage_rect, player_start, bounds }
     }
 }
 
@@ -244,6 +302,50 @@ fn curb_parking(rng: &mut Rng) -> Vec<ParkingSpot> {
         }
     }
     spots
+}
+
+/// Palms on the sidewalks opposite the lamps, street furniture near corners.
+fn props_along_roads(rng: &mut Rng) -> Vec<PropSpot> {
+    let mut props = Vec::new();
+    let curb = ROAD_HALF + 4.0;
+    let mut push = |kind, pos, rng: &mut Rng| props.push(PropSpot { kind, pos, seed: rng.next_u64() });
+    for line in 0..=GRID {
+        let c = line as f32 * BLOCK;
+        for block in 0..GRID {
+            for t in [0.3, 0.75] {
+                let along = (block as f32 + t) * BLOCK;
+                if line < GRID && rng.chance(0.6) {
+                    push(PropKind::Palm, Vec2::new(along, c + curb), rng);
+                }
+                if line > 0 && rng.chance(0.6) {
+                    push(PropKind::Palm, Vec2::new(c - curb, along), rng);
+                }
+            }
+            let corner = (block as f32 + if rng.chance(0.5) { 0.2 } else { 0.8 }) * BLOCK;
+            let kind = *rng.pick(&[PropKind::Bin, PropKind::Hydrant, PropKind::NewsBox]);
+            if line > 0 && rng.chance(0.7) {
+                push(kind, Vec2::new(corner, c - curb), rng);
+            }
+        }
+    }
+    props
+}
+
+/// Four signals per inner intersection, one on each corner, arms over the road.
+fn signals_at_intersections() -> Vec<SignalSpot> {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let curb = ROAD_HALF + 4.0;
+    let mut signals = Vec::new();
+    for i in 1..GRID {
+        for j in 1..GRID {
+            let c = Vec2::new(i as f32, j as f32) * BLOCK;
+            signals.push(SignalSpot { pos: c + Vec2::new(-curb, -curb), heading: FRAC_PI_2, vertical: true });
+            signals.push(SignalSpot { pos: c + Vec2::new(curb, curb), heading: -FRAC_PI_2, vertical: true });
+            signals.push(SignalSpot { pos: c + Vec2::new(-curb, curb), heading: PI, vertical: false });
+            signals.push(SignalSpot { pos: c + Vec2::new(curb, -curb), heading: 0.0, vertical: false });
+        }
+    }
+    signals
 }
 
 /// Lamps on the sidewalks, two per block side, arms reaching over the road.
@@ -318,9 +420,31 @@ mod tests {
     }
 
     #[test]
+    fn props_and_signals_stand_on_sidewalks() {
+        let city = CityLayout::generate(42);
+        assert!(!city.props.is_empty() && !city.signals.is_empty());
+        for p in city.props.iter().map(|p| p.pos).chain(city.signals.iter().map(|s| s.pos)) {
+            assert!(!on_road(p), "{p} is on a road");
+            assert!(city.buildings.iter().all(|b| !b.rect.contains(p)), "{p} is inside a building");
+        }
+    }
+
+    #[test]
     fn parked_cars_stay_clear_of_the_lanes() {
         let clearance = PARKED - LANE;
         assert!(clearance >= 2.0 * crate::vehicle::physics::CIRCLE_RADIUS);
+    }
+
+    #[test]
+    fn crossing_traffic_never_both_has_green() {
+        let mut t = 0.0;
+        while t < SIGNAL_CYCLE {
+            let (v, h) = (signal_light(true, t), signal_light(false, t));
+            assert!(v == Light::Red || h == Light::Red, "both axes moving at t={t}");
+            t += 0.05;
+        }
+        assert_eq!(signal_light(true, 0.0), Light::Green);
+        assert_eq!(signal_light(false, 0.0), Light::Red);
     }
 
     #[test]

@@ -90,9 +90,18 @@ impl Baked {
     }
 }
 
+/// Draws a stack that never turns. Pure CPU work, safe to run on any thread.
+pub fn draw_static(sheet: &SliceSheet, heading: f32) -> StackImage {
+    rasterize_fit(sheet, stack_params(heading), Some(OUTLINE), Fit::Tight)
+}
+
 pub fn bake(images: &mut Assets<Image>, sheet: &SliceSheet, heading: f32) -> Baked {
-    let stack = rasterize_fit(sheet, stack_params(heading), Some(OUTLINE), Fit::Tight);
-    let (image, anchor) = upload(images, &stack);
+    upload_static(images, &draw_static(sheet, heading))
+}
+
+/// Uploads a stack drawn by `draw_static`.
+pub fn upload_static(images: &mut Assets<Image>, stack: &StackImage) -> Baked {
+    let (image, anchor) = upload(images, stack);
     Baked {
         image,
         anchor,

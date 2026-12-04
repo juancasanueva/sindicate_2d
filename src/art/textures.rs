@@ -7,7 +7,8 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 use crate::city::layout::{BLOCK, CityLayout, ROAD_HALF, SIDEWALK, city_size, nearest_line};
-use crate::projection::{SQUASH, from_screen, to_camera, to_screen};
+use crate::projection::{PPU, SQUASH, from_screen, to_camera, to_screen};
+use crate::util::par::par_map;
 use crate::stacking::sheet::Rgba;
 
 pub struct Canvas {
@@ -86,7 +87,6 @@ pub fn ground(_layout: &CityLayout) -> (Canvas, Vec2) {
     let min = corners.iter().copied().reduce(Vec2::min).unwrap();
     let max = corners.iter().copied().reduce(Vec2::max).unwrap();
     let (width, height) = ((max.x - min.x) as usize, (max.y - min.y) as usize);
-    let mut canvas = Canvas::new(width, height);
 
     const ASPHALT: [u8; 3] = [33, 36, 50];
     const PUDDLE: [u8; 3] = [20, 24, 40];
@@ -97,23 +97,22 @@ pub fn ground(_layout: &CityLayout) -> (Canvas, Vec2) {
     const LINE: [u8; 3] = [150, 118, 52];
     const STRIPE: [u8; 3] = [86, 90, 104];
 
-    for row in 0..height {
+    let rows = par_map((0..height).collect(), |row| {
         let screen_y = max.y - row as f32 - 0.5;
-        for col in 0..width {
+        (0..width).map(|col| {
             let world = from_screen(Vec2::new(min.x + col as f32 + 0.5, screen_y));
             let (wx, wy) = (world.x, world.y);
             let grain = ((hash(col as i32, row as i32, 7) - 0.5) * 6.0) as i32;
             let inside = (-ROAD_HALF..=size + ROAD_HALF).contains(&wx) && (-ROAD_HALF..=size + ROAD_HALF).contains(&wy);
             if !inside {
-                canvas.set(col, row, tint(VOID, grain));
-                continue;
+                return tint(VOID, grain);
             }
             let lx = wx - nearest_line(wx) as f32 * BLOCK;
             let ly = wy - nearest_line(wy) as f32 * BLOCK;
             let on_v = lx.abs() <= ROAD_HALF;
             let on_h = ly.abs() <= ROAD_HALF;
 
-            let color = if on_v || on_h {
+            if on_v || on_h {
                 let wet = noise(wx, wy, 26.0, 11) * 0.7 + noise(wx, wy, 9.0, 12) * 0.3;
                 let wet_above = noise(wx, wy + 1.4, 26.0, 11) * 0.7 + noise(wx, wy + 1.4, 9.0, 12) * 0.3;
                 if wet > 0.7 {
@@ -137,11 +136,11 @@ pub fn ground(_layout: &CityLayout) -> (Canvas, Vec2) {
                 }
             } else {
                 tint(LOT, grain)
-            };
-            canvas.set(col, row, color);
-        }
-    }
-    (canvas, min)
+            }
+        })
+        .collect::<Vec<Rgba>>()
+    });
+    (Canvas { w: width, h: height, px: rows.concat() }, min)
 }
 
 /// Dashed center line on a straight road (not inside an intersection).
@@ -261,6 +260,7 @@ pub fn arrow() -> Canvas {
 /// Returns the canvas; its center is the decal's ground point.
 pub fn ground_decal(half: f32, paint: impl Fn(Vec2) -> Option<Rgba>) -> Canvas {
     let reach = to_camera(Vec2::splat(half)).abs().max(to_camera(Vec2::new(half, -half)).abs());
+    let reach = reach * PPU;
     let (w, h) = ((reach.x * 2.0).ceil() as usize + 2, (reach.y * SQUASH * 2.0).ceil() as usize + 2);
     let mut canvas = Canvas::new(w, h);
     for y in 0..h {
@@ -309,7 +309,7 @@ mod tests {
         let (canvas, corner) = ground(&CityLayout::generate(1));
         // Each city corner, plus margin, lands inside the canvas.
         let span = city_size() + 2.0 * GROUND_MARGIN;
-        assert!((canvas.w as f32 - span * std::f32::consts::SQRT_2).abs() <= 2.0);
+        assert!((canvas.w as f32 - span * std::f32::consts::SQRT_2 * PPU).abs() <= 2.0);
         for c in [Vec2::ZERO, Vec2::splat(city_size()), Vec2::new(0.0, city_size()), Vec2::new(city_size(), 0.0)] {
             let s = to_screen(c) - corner;
             assert!(s.x >= 0.0 && s.y >= 0.0 && s.x < canvas.w as f32 && s.y < canvas.h as f32, "{c} outside");
@@ -323,7 +323,7 @@ mod tests {
         // A world-aligned square turns into a diamond: its corners sit at the
         // canvas edge midpoints, and the canvas corners stay clear.
         assert!(!opaque(0, 0) && !opaque(marker.w - 1, marker.h - 1));
-        assert!((0..marker.h).any(|y| opaque(1, y) || opaque(0, y)), "left corner bracket missing");
+        assert!((0..marker.h).any(|y| (0..4).any(|x| opaque(x, y))), "left corner bracket missing");
         assert!(marker.w > marker.h, "flattened by the camera tilt");
     }
 }

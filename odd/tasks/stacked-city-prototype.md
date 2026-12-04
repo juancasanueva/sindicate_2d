@@ -7,13 +7,17 @@ Branch: feat/stacked-city-prototype · Delivery: ask-on-risk · Test runner: `ca
 - S2 (L2): Slice art source: "Procedural (Recommended)" — voxel models generated in Rust at startup, sliced into sheets.
 - S3 (assumption): Genre features taken from the reference page: walk, steal/drive cars with weight and handbrake, traffic, heat with police pursuit, jobs for cash, rainy neon night mood. Original names, characters and premise.
 - S5 (L7): "make thew camera angle similar to https://frostpunchgames.itch.io/rainy-corner" — reference screenshot: streets diagonal (~30° on screen both ways), low tilt, close zoom.
+- S6 (L9): "make it more like the rainy corner game" → chosen: "Detail & scale" — bigger, more detailed car and person models, street props (traffic lights, palm trees, bins, signs). Boundary: genre and feel only; no copying of its characters, story, setting, HUD layout or CRT/tilt-shift look.
+- S7 (L9): "Street life" — pedestrians on sidewalks, traffic stops at traffic lights, honking, people react to carjackings and crashes.
+- S8 (L9): "Action" — on-foot shooting (click), player health, police get out and shoot back, ragdoll-style knockdowns.
+- S9 (L9): "HUD & mood" — health and heat bars, minimap with GPS distance, job prompt box, warmer amber-and-blue grade; our own layout and styling.
 - S4 (assumption, from stacked-sprite skill): rotate→squash→lift per slice, nearest sampling, lift round(z*spacing), sort whole stacks by ground y, whole-pixel positions, outline once on the finished stack, static stacks baked once.
 
 ## Design
 
 - World units = pixels, y-up. Screen mapping: rotate by YAW = -45°, then `screen = round(cx, cy * SQUASH)`, SQUASH = 0.6; depth from camera-space y.
 - Stacks rasterized on CPU into an `Image` (inverse mapping, no holes); cars re-rasterize when their turn changes; buildings/lamps baked once.
-- Camera: integer zoom (default 4, 2..6) with nearest filtering. WASD on foot is screen-relative.
+- PPU = 2 screen px per world unit (art at 2x voxels; physics in world units). Camera: integer zoom (default 2, 1..3) with nearest filtering. WASD on foot is screen-relative.
 
 ## Tasks
 
@@ -23,6 +27,11 @@ Branch: feat/stacked-city-prototype · Delivery: ask-on-risk · Test runner: `ca
 - [x] T4 S3 inline: traffic AI, heat, police, jobs, HUD. Routing in 5f563da, systems in the game-layer commit.
 - [x] T5 S1 inline: rain, light pools, headlights, vignette. Game-layer commit.
 - [x] T6 S5 inline: 45° yaw, squash 0.6, zoom 4; ground and marker drawn through the inverse projection; buildings baked turned with exact screen rects.
+
+- [x] T7 S6 inline: pixels-per-unit 2 in the projection; detailed car (sedan, van, taxi, police), person (walk frames, downed frame), lamps; props (traffic lights, palms, bins, hydrants).
+- [ ] T8 S7 inline: traffic-light cycle + AI stop lines; sidewalk pedestrians; panic reactions; synthesized horn/rain/siren audio.
+- [ ] T9 S8 inline: health, hitscan shooting, police officers on foot, knockdowns, going down + respawn.
+- [ ] T10 S9 inline: bars, rotated minimap + GPS distance, job box, color grade + bloom.
 
 ## Log
 
@@ -34,3 +43,5 @@ Branch: feat/stacked-city-prototype · Delivery: ask-on-risk · Test runner: `ca
 - L6: Next ideas (not requested): pedestrians on sidewalks, sound, more job types, on-foot shooting, tuning police difficulty.
 - L7 (2026-12-04): "make thew camera angle similar to https://frostpunchgames.itch.io/rainy-corner" (user attached a gameplay screenshot).
 - L8: T6 verified: 49 tests (diagonal streets, round trip, depth band, turn mapping, flat diamond marker), clippy clean, offscreen frames walking and driving (front, taillights and beam aligned). Squash kept at 0.6, not 0.58, per the roofs-get-thin limit.
+- L9 (2026-12-04): "make it more like the rainy corner game" → user picked all four areas: "Detail & scale, Street life, Action, HUD & mood".
+- L10: T7 verified: 55 tests (car footprints, headlights front, person poses differ, one signal lamp lit per frame, signal axes never both green, props/signals on sidewalks), clippy clean, offscreen frames walking and in a chase. Buildings use solid voxel cores; ground and buildings baked on all cores via `util::par::par_map`.

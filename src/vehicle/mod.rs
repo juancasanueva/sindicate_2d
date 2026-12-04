@@ -85,9 +85,12 @@ pub struct CarArt {
 
 impl CarArt {
     fn build() -> Self {
-        let civilian = palette::CAR_PAINT.iter().map(|&paint| Arc::new(models::car(paint, false).to_slice_sheet())).collect();
-        let black = palette::CAR_PAINT[4];
-        let lit = models::car(black, true);
+        use models::Body;
+        let sheet = |body, paint| Arc::new(models::car(body, paint).to_slice_sheet());
+        let mut civilian: Vec<_> = palette::CAR_PAINT.iter().map(|&paint| sheet(Body::Sedan, paint)).collect();
+        civilian.extend(palette::CAR_PAINT[..4].iter().map(|&paint| sheet(Body::Van, paint)));
+        civilian.extend([sheet(Body::Taxi, palette::TAXI_YELLOW), sheet(Body::Taxi, palette::TAXI_YELLOW)]);
+        let lit = models::car(Body::Police, palette::POLICE_BLACK);
         let mut swapped = lit.clone();
         for z in 0..swapped.h {
             for y in 0..swapped.d {
@@ -116,7 +119,7 @@ pub struct BeamImage(pub Handle<Image>);
 impl FromWorld for BeamImage {
     fn from_world(world: &mut World) -> Self {
         let mut images = world.resource_mut::<Assets<Image>>();
-        Self(images.add(textures::headlight_cone(46, 0.32).to_image()))
+        Self(images.add(textures::headlight_cone(92, 0.32).to_image()))
     }
 }
 
@@ -329,7 +332,7 @@ fn update_headlights(
             // The pivot squashes; the beam turns in the camera's frame before that.
             let angle = projection::camera_angle(car.state.heading);
             transform.rotation = Quat::from_rotation_z(angle);
-            transform.translation = (Vec2::from_angle(angle) * 10.0).extend(0.0);
+            transform.translation = (Vec2::from_angle(angle) * 10.0 * projection::PPU).extend(0.0);
         }
     }
 }

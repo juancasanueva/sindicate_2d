@@ -10,6 +10,10 @@ use bevy::math::Vec2;
 /// and the ground use it. Below about 0.6 roofs get too thin.
 pub const SQUASH: f32 = 0.6;
 
+/// Screen pixels (at zoom 1) per world unit. Art is drawn at this resolution,
+/// so models have twice the voxels of their world footprint.
+pub const PPU: f32 = 2.0;
+
 /// Camera yaw: world east runs down-right on screen, north runs up-right.
 pub const YAW: f32 = -FRAC_PI_4;
 
@@ -38,7 +42,7 @@ pub fn from_camera(camera: Vec2) -> Vec2 {
 
 /// Screen position of a world point, unrounded.
 pub fn to_screen_exact(world: Vec2) -> Vec2 {
-    let c = to_camera(world);
+    let c = to_camera(world) * PPU;
     Vec2::new(c.x, c.y * SQUASH)
 }
 
@@ -49,7 +53,7 @@ pub fn to_screen(world: Vec2) -> Vec2 {
 
 /// The world point on the ground under a screen position.
 pub fn from_screen(screen: Vec2) -> Vec2 {
-    from_camera(Vec2::new(screen.x, screen.y / SQUASH))
+    from_camera(Vec2::new(screen.x, screen.y / SQUASH) / PPU)
 }
 
 /// Draw depth for an object touching the ground at `world`: higher up the

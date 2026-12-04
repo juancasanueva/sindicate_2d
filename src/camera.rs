@@ -11,8 +11,8 @@ use crate::projection::{self, z};
 use crate::stacking::render::WorldPos;
 use crate::vehicle::Car;
 
-const MIN_ZOOM: u32 = 2;
-const MAX_ZOOM: u32 = 6;
+const MIN_ZOOM: u32 = 1;
+const MAX_ZOOM: u32 = 3;
 
 pub struct CameraPlugin;
 
@@ -42,7 +42,7 @@ pub struct MainCamera {
 struct Vignette;
 
 fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>, city: Res<City>) {
-    let zoom = 4;
+    let zoom = 2;
     commands.spawn((
         Camera2d,
         Projection::from(OrthographicProjection { scale: 1.0 / zoom as f32, ..OrthographicProjection::default_2d() }),

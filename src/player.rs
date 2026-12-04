@@ -5,14 +5,15 @@ use std::sync::Arc;
 
 use bevy::prelude::*;
 
-use crate::art::models::{self, palette};
+use crate::art::models::{self, Look, PERSON_POSES, palette};
+use crate::util::rng::Rng;
 use crate::city::{City, Walls};
 use crate::crime::Offense;
 use crate::game::{GameRng, GameSet, dt};
 use crate::hud::Toast;
 use crate::projection;
 use crate::stacking::render::{DynamicStack, Heading, WorldPos, dynamic_stack};
-use crate::stacking::sheet::SliceSheet;
+use crate::stacking::sheet::{SliceSheet, Voxel};
 use crate::vehicle::physics::{CIRCLE_RADIUS, CarInput, circle_vs_rect};
 use crate::vehicle::{Car, PlayerDriven, PoliceDriver, TrafficDriver};
 
@@ -52,28 +53,51 @@ pub struct ForceExit;
 
 #[derive(Resource)]
 pub struct PersonArt {
-    player: Arc<SliceSheet>,
-    people: Vec<Arc<SliceSheet>>,
+    pub player: Vec<Arc<SliceSheet>>,
+    /// A few civilian looks, each with every pose.
+    pub people: Vec<Vec<Arc<SliceSheet>>>,
+    pub police: Vec<Arc<SliceSheet>>,
+}
+
+/// Every pose of one look, in `PERSON_POSES` order (stack frames).
+pub fn person_frames(look: Look) -> Vec<Arc<SliceSheet>> {
+    PERSON_POSES.iter().map(|&pose| Arc::new(models::person(look, pose).to_slice_sheet())).collect()
 }
 
 impl PersonArt {
     fn build() -> Self {
-        let player = Arc::new(models::person(Voxel::solid(140, 40, 48), palette::SKIN[0]).to_slice_sheet());
-        let shirts = [Voxel::solid(60, 90, 140), Voxel::solid(160, 150, 120), Voxel::solid(60, 110, 70), Voxel::solid(120, 120, 130)];
-        let people = shirts
-            .iter()
-            .zip(palette::SKIN.iter().cycle())
-            .map(|(&shirt, &skin)| Arc::new(models::person(shirt, skin).to_slice_sheet()))
-            .collect();
-        Self { player, people }
+        let player = Look { shirt: Voxel::solid(140, 40, 48), pants: palette::PANTS[0], skin: palette::SKIN[0], hair: palette::HAIR[0] };
+        let mut rng = Rng::new(31);
+        Self {
+            player: person_frames(player),
+            people: (0..8).map(|_| person_frames(Look::random(&mut rng))).collect(),
+            police: person_frames(Look::police()),
+        }
     }
 }
 
-use crate::stacking::sheet::Voxel;
+/// Walk animation: alternates the two step poses while moving.
+#[derive(Component, Default)]
+pub struct Gait {
+    phase: f32,
+}
+
+impl Gait {
+    /// Advances by `distance` walked and returns the frame to show.
+    pub fn step(&mut self, distance: f32) -> usize {
+        if distance <= 0.01 {
+            self.phase = 0.0;
+            return 0;
+        }
+        self.phase += distance / 7.0;
+        1 + (self.phase as usize % 2)
+    }
+}
 
 fn spawn_player(mut commands: Commands, mut images: ResMut<Assets<Image>>, art: Res<PersonArt>, city: Res<City>) {
     commands.spawn((
-        dynamic_stack(&mut images, vec![art.player.clone()], city.0.player_start, std::f32::consts::FRAC_PI_2),
+        dynamic_stack(&mut images, art.player.clone(), city.0.player_start, std::f32::consts::FRAC_PI_2),
+        Gait::default(),
         Player { driving: None },
         Name::new("Player"),
     ));
@@ -87,10 +111,10 @@ fn walk(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     walls: Res<Walls>,
-    player: Single<(&Player, &mut WorldPos, &mut Heading)>,
+    player: Single<(&Player, &mut WorldPos, &mut Heading, &mut Gait, &mut DynamicStack)>,
     cars: Query<&Car>,
 ) {
-    let (player, mut pos, mut heading) = player.into_inner();
+    let (player, mut pos, mut heading, mut gait, mut stack) = player.into_inner();
     if player.driving.is_some() {
         return;
     }
@@ -102,7 +126,10 @@ fn walk(
         pos.0 += world * speed * dt(&time);
         heading.0 = world.to_angle();
     }
+    let before = pos.0;
     pos.0 = push_out(pos.0, &walls.0, cars.iter());
+    let moved = if wish == Vec2::ZERO { 0.0 } else { before.distance(pos.0).max(1.0) * dt(&time) * 60.0 };
+    stack.frame = gait.step(moved);
 }
 
 fn push_out<'a>(mut p: Vec2, walls: &[Rect], cars: impl Iterator<Item = &'a Car>) -> Vec2 {
@@ -180,9 +207,10 @@ fn enter_or_exit(
         offenses.write(Offense(1.0));
         toast.show("Carjacked!");
         let away = state.forward().perp();
-        let sheet = rng.0.pick(&art.people).clone();
+        let frames = rng.0.pick(&art.people).clone();
         commands.spawn((
-            dynamic_stack(&mut images, vec![sheet], state.pos + away * 12.0, away.to_angle()),
+            dynamic_stack(&mut images, frames, state.pos + away * 12.0, away.to_angle()),
+            Gait::default(),
             Fleeing { vel: away * 70.0, ttl: 6.0 },
         ));
     } else {
@@ -222,14 +250,17 @@ fn forced_exit(
     *visibility = Visibility::Inherited;
 }
 
+type FleeingPerson<'a> =
+    (Entity, &'a mut Fleeing, &'a mut WorldPos, &'a mut Heading, &'a mut DynamicStack, &'a mut Gait);
+
 fn flee(
     mut commands: Commands,
     time: Res<Time>,
     walls: Res<Walls>,
-    mut people: Query<(Entity, &mut Fleeing, &mut WorldPos, &mut Heading, &mut DynamicStack), Without<Player>>,
+    mut people: Query<FleeingPerson, Without<Player>>,
 ) {
     let dt = dt(&time);
-    for (entity, mut fleeing, mut pos, mut heading, _) in &mut people {
+    for (entity, mut fleeing, mut pos, mut heading, mut stack, mut gait) in &mut people {
         fleeing.ttl -= dt;
         if fleeing.ttl <= 0.0 {
             commands.entity(entity).despawn();
@@ -240,6 +271,7 @@ fn flee(
             // Bumped into a wall: run along it.
             fleeing.vel = fleeing.vel.perp();
         }
+        stack.frame = gait.step(next.distance(pos.0));
         pos.0 = next;
         heading.0 = fleeing.vel.to_angle();
     }
