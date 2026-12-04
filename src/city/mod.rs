@@ -99,7 +99,7 @@ fn spawn_city(
     // Models face +y in their sheets; facing south keeps them aligned with the street grid.
     let facing_south = -std::f32::consts::FRAC_PI_2;
     let mut spots: Vec<(Rect, usize, u64)> = layout.buildings.iter().map(|b| (b.rect, b.floors, b.seed)).collect();
-    spots.push((layout.garage_rect, 2, 7));
+    spots.push((layout.garage_rect, 4, 7));
     // Buildings are the bulk of startup work: draw them on every core, upload here.
     let drawn = par_map(spots, |(rect, floors, seed)| {
         let size = rect.size() * PPU;

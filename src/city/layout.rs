@@ -213,7 +213,7 @@ impl CityLayout {
                     garage_rect = Rect::new(lot.min.x + 16.0, lot.min.y, lot.max.x - 16.0, lot.min.y + 70.0);
                     buildings.push(BuildingSpot {
                         rect: Rect::new(lot.min.x, lot.min.y + 78.0, lot.max.x, lot.max.y),
-                        floors: 6,
+                        floors: 8,
                         seed: rng.next_u64(),
                     });
                     continue;
@@ -254,7 +254,7 @@ fn split_lot(lot: Rect, rng: &mut Rng, out: &mut Vec<BuildingSpot>) {
     const ALLEY: f32 = 6.0;
     let mut push = |rect: Rect, rng: &mut Rng| {
         let tall = rng.chance(0.2);
-        let floors = if tall { rng.range_i32(8, 12) } else { rng.range_i32(2, 6) } as usize;
+        let floors = if tall { rng.range_i32(11, 16) } else { rng.range_i32(4, 8) } as usize;
         out.push(BuildingSpot { rect, floors, seed: rng.next_u64() });
     };
     let mid = lot.center();
