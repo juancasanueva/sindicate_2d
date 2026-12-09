@@ -18,9 +18,9 @@ cargo run
 | Space | Handbrake (drift) |
 | Mouse wheel | Zoom (integer steps, 1x to 3x) |
 
-Heat rises when you steal cars, crash into them, shoot, or knock people down. Police are dispatched per star. Stay out of their sight to cool down, and stay fast or they will box you in and bust you. From two stars up, officers get out of their cruisers and shoot back. If your health runs out you wake up at the clinic, minus part of your cash. The chop shop only buys when you have no heat.
+Heat rises when you steal cars, crash into them, shoot, or knock people down. Police are dispatched per star. Stay out of their sight to cool down, and stay fast or they will box you in and bust you. From two stars up, officers get out of their cruisers and shoot back. At four stars they park two cruisers across the road ahead of you (ram through or turn off), and at five a helicopter arrives: its searchlight chases you, slower than a fast car but faster than you can run, and while you are in the light the heat can't cool. Both are called off when the heat drops below three stars. If your health runs out you wake up at the clinic, minus part of your cash. The chop shop only buys when you have no heat.
 
-The streets are alive: traffic stops at signals, queues, and honks when you block it; pedestrians walk the sidewalks and run from carjackings, crashes and gunfire. The HUD shows cash, health and heat (top left), the current job (bottom left), and a minimap turned like the camera with a GPS route and distance (bottom right). All sounds (horn, siren, rain, gunshots, crashes) are synthesized at startup.
+The streets are alive: traffic stops at signals, queues, and honks when you block it; pedestrians walk the sidewalks and run from carjackings, crashes and gunfire. The HUD shows cash, health and heat (top left), the current job (bottom left), and a minimap turned like the camera with a GPS route and distance (bottom right). All sounds (horn, siren, helicopter rotor, rain, gunshots, crashes) are synthesized at startup.
 
 ## How the sprite stacking works
 
@@ -45,14 +45,15 @@ The camera is turned 45 degrees, so streets run diagonally. A world point is rot
 | `src/street.rs` | Pedestrians on sidewalk loops, panic |
 | `src/combat/` | Hitscan (`ray.rs`), shooting, knockdowns, health, officers on foot (`police.rs`) |
 | `src/audio/` | Sound synthesis to WAV (`synth.rs`) and playback |
-| `src/player.rs`, `src/crime.rs`, `src/jobs.rs` | On foot, heat and police, chop-shop payouts and the GPS waypoint |
+| `src/player.rs`, `src/crime.rs`, `src/jobs.rs` | On foot, heat, police and roadblocks, chop-shop payouts and the GPS waypoint |
+| `src/heli.rs` | The five-star helicopter, its shadow and its searchlight |
 | `src/weather.rs`, `src/camera.rs`, `src/hud/` | Rain, follow camera with bloom and grading, HUD and minimap |
 | `src/debug.rs` | Scripted checks (below) |
 
 ## Checks
 
 ```sh
-cargo test       # stacking, physics, AI routing and stop lines, layout, projection, hitscan, sound, GPS
+cargo test       # stacking, physics, AI routing and stop lines, layout, projection, hitscan, sound, GPS, roadblocks, searchlight
 cargo clippy --all-targets
 SINDICATE_SCREENSHOT=shot.png cargo run                         # renders offscreen, saves, quits
 SINDICATE_DEMO=drive SINDICATE_SHOT_AT=6 SINDICATE_SCREENSHOT=shot.png cargo run   # steal a car, drive in circles
@@ -64,4 +65,5 @@ SINDICATE_DEMO=wreck SINDICATE_SHOT_AT=4.6 SINDICATE_SCREENSHOT=shot.png cargo r
 SINDICATE_DEMO=boxin cargo run                                           # sit in a car while wanted; the police box you in
 SINDICATE_DEMO=gear SINDICATE_SHOT_AT=3.55 SINDICATE_SCREENSHOT=shot.png cargo run   # pick up a downed officer's gear, switch with Q, fire
 SINDICATE_DEMO=story cargo run                                           # reads Vera's lines and does her first three jobs (logged)
+SINDICATE_DEMO=heli SINDICATE_SHOT_AT=7 SINDICATE_SCREENSHOT=shot.png cargo run    # five stars: a roadblock ahead, the helicopter's searchlight (logged)
 ```

@@ -282,6 +282,50 @@ pub fn light_pool(radius: f32, color: [u8; 3], max_alpha: f32) -> Canvas {
     canvas
 }
 
+/// A soft-edged dark ellipse cast on the ground, already squashed for the
+/// camera: solid in the middle, fading over the outer third.
+pub fn ground_shadow(radius: f32, max_alpha: f32) -> Canvas {
+    let w = (radius * 2.0).ceil() as usize;
+    let h = (radius * 2.0 * SQUASH).ceil() as usize;
+    let mut canvas = Canvas::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (x as f32 + 0.5 - w as f32 / 2.0) / radius;
+            let dy = (y as f32 + 0.5 - h as f32 / 2.0) / (radius * SQUASH);
+            let edge = ((1.0 - (dx * dx + dy * dy).sqrt()) * 3.0).clamp(0.0, 1.0);
+            let a = dither(edge, x, y, 4.0) * max_alpha;
+            if a > 0.0 {
+                canvas.set(x, y, [6, 6, 14, (a * 255.0) as u8]);
+            }
+        }
+    }
+    canvas
+}
+
+/// A searchlight beam hanging down from its lamp (row 0): `near` pixels wide
+/// at the lamp, `far` at the ground, soft at the sides and brighter lower down.
+pub fn light_beam(length: usize, near: f32, far: f32, color: [u8; 3], max_alpha: f32) -> Canvas {
+    let w = far.ceil() as usize + 2;
+    let mut canvas = Canvas::new(w, length);
+    for y in 0..length {
+        let t = (y as f32 + 0.5) / length as f32;
+        let half = (near + (far - near) * t) / 2.0;
+        for x in 0..w {
+            let dx = ((x as f32 + 0.5 - w as f32 / 2.0) / half).abs();
+            if dx >= 1.0 {
+                continue;
+            }
+            // Brighter lower down, fading out just above the ground so
+            // whatever stands in the light stays clear.
+            let a = dither((1.0 - dx * dx) * (0.3 + 0.7 * t) * ((1.0 - t) * 4.0).min(1.0), x, y, 4.0) * max_alpha;
+            if a > 0.0 {
+                canvas.set(x, y, [color[0], color[1], color[2], (a * 255.0) as u8]);
+            }
+        }
+    }
+    canvas
+}
+
 /// A headlight beam pointing +x (unsquashed; the pivot squashes it).
 pub fn headlight_cone(length: usize, spread: f32) -> Canvas {
     let h = (length as f32 * spread * 2.0).ceil() as usize + 2;
@@ -464,6 +508,24 @@ mod tests {
         assert!(center > 0);
         assert_eq!(pool.px[0][3], 0);
         assert_eq!(pool.h, (40.0 * SQUASH).ceil() as usize);
+    }
+
+    #[test]
+    fn light_beam_widens_towards_the_ground() {
+        let beam = light_beam(60, 4.0, 40.0, [220, 230, 255], 0.3);
+        let lit = |y: usize| (0..beam.w).filter(|&x| beam.px[y * beam.w + x][3] > 0).count();
+        assert!(lit(2) < lit(20) && lit(20) < lit(40), "{} {} {}", lit(2), lit(20), lit(40));
+        let glow = |y: usize| (0..beam.w).map(|x| beam.px[y * beam.w + x][3] as u32).sum::<u32>();
+        assert!(glow(59) * 4 < glow(40), "fades out at the ground: {} vs {}", glow(59), glow(40));
+        assert!(beam.px.iter().all(|p| p[3] <= (0.3 * 255.0) as u8 + 1));
+    }
+
+    #[test]
+    fn ground_shadow_is_solid_in_the_middle_and_clear_outside() {
+        let shadow = ground_shadow(20.0, 0.6);
+        assert_eq!(shadow.px[(shadow.h / 2) * shadow.w + shadow.w / 2][3], (0.6 * 255.0) as u8);
+        assert_eq!(shadow.px[0][3], 0);
+        assert!(shadow.w > shadow.h);
     }
 
     #[test]

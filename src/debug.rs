@@ -12,6 +12,8 @@
 //! - `SINDICATE_DEMO=gear` drops a downed officer's gear by the player, picks it up, switches weapon and fires.
 //! - `SINDICATE_DEMO=story` reads through Vera's lines and does her first three jobs (logged).
 //! - `SINDICATE_DEMO=boxin` sits in a car with heat up and waits for the police to box it in.
+//! - `SINDICATE_DEMO=heli` drives east at five stars until a roadblock goes up ahead, stops short
+//!   of it and waits under the helicopter's searchlight (logged).
 
 use bevy::camera::RenderTarget;
 use bevy::prelude::*;
@@ -58,6 +60,9 @@ impl Plugin for DebugPlugin {
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("boxin") {
             app.add_systems(Update, demo_box_in.before(GameSet::Input));
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("heli") {
+            app.add_systems(Update, demo_heli.before(GameSet::Input));
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("drive") {
             app.add_systems(Update, demo_drive.before(GameSet::Input));
@@ -264,6 +269,80 @@ fn demo_box_in(
     keys.release(KeyCode::KeyE);
     // Wanted, but too few stars for the officers to get out and shoot.
     heat.level = heat.level.max(1.5);
+}
+
+/// Gets in a car, sets five stars, drives east along a road until a
+/// roadblock is up ahead, stops short of it and sits under the searchlight.
+#[allow(clippy::too_many_arguments)]
+fn demo_heli(
+    time: Res<Time>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut step: Local<u32>,
+    mut logged: Local<f32>,
+    mut heat: ResMut<crate::crime::Heat>,
+    mut dialogue: ResMut<crate::story::Dialogue>,
+    player: Single<(&Player, &mut WorldPos)>,
+    mut cars: Query<&mut Car, Without<Player>>,
+    blocks: Query<&WorldPos, (With<crate::crime::Roadblock>, Without<Player>)>,
+    helis: Query<&crate::heli::Helicopter>,
+) {
+    use crate::city::layout::{BLOCK, Dir, lane_point};
+    let now = time.elapsed_secs();
+    let (player, mut pos) = player.into_inner();
+    keys.release(KeyCode::KeyE);
+    heat.level = crate::crime::MAX_HEAT;
+    // Vera's opening lines would cover the view.
+    while dialogue.line().is_some() {
+        dialogue.advance();
+    }
+    match (*step, player.driving) {
+        (0, None) if now > 0.5 => {
+            let nearest = cars.iter().map(|c| c.state.pos).min_by(|a, b| a.distance(pos.0).total_cmp(&b.distance(pos.0)));
+            if let Some(at) = nearest {
+                pos.0 = at + Vec2::new(0.0, -12.0);
+                keys.press(KeyCode::KeyE);
+                *step = 1;
+            }
+        }
+        (1, Some(entity)) => {
+            // A long straight run east along road 3.
+            if let Ok(mut car) = cars.get_mut(entity) {
+                car.state = crate::vehicle::physics::CarState::new(lane_point(Dir::East, 3, 1.6 * BLOCK), 0.0);
+            }
+            info!("heli demo: driving east from {}", lane_point(Dir::East, 3, 1.6 * BLOCK));
+            *step = 2;
+        }
+        (2, Some(entity)) => {
+            let Ok(car) = cars.get(entity) else { return };
+            let ahead = blocks.iter().map(|b| b.0.x - car.state.pos.x).filter(|d| *d > 0.0).fold(f32::INFINITY, f32::min);
+            if ahead < 110.0 {
+                keys.release(KeyCode::KeyW);
+                keys.press(KeyCode::KeyS);
+                info!("heli demo: braking {ahead:.0} short of the roadblock");
+                *step = 3;
+            } else {
+                keys.press(KeyCode::KeyW);
+            }
+        }
+        (3, Some(entity)) if cars.get(entity).is_ok_and(|c| c.state.forward_speed() < 5.0) => {
+            keys.release(KeyCode::KeyS);
+            info!("heli demo: stopped at {}", pos.0);
+            *step = 4;
+        }
+        _ => {}
+    }
+    if now - *logged >= 1.0 {
+        *logged = now;
+        let blocks: Vec<String> = blocks.iter().map(|b| format!("{:.0}", b.0)).collect();
+        for heli in &helis {
+            info!(
+                "heli demo t={now:.0}: player {:.0}, roadblock {blocks:?}, helicopter over {:.0}, spot {:.0} away from the player",
+                pos.0,
+                heli.ground,
+                heli.spot.distance(pos.0)
+            );
+        }
+    }
 }
 
 fn demo_shoot(

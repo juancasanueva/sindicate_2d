@@ -8,6 +8,7 @@ use crate::city::CityPlugin;
 use crate::combat::CombatPlugin;
 use crate::crime::CrimePlugin;
 use crate::debug::DebugPlugin;
+use crate::heli::HeliPlugin;
 use crate::hud::HudPlugin;
 use crate::jobs::JobsPlugin;
 use crate::player::PlayerPlugin;
@@ -66,6 +67,7 @@ impl Plugin for GamePlugin {
                 CombatPlugin,
                 SoundPlugin,
                 crate::story::StoryPlugin,
+                HeliPlugin,
             ))
             .add_systems(
                 Update,

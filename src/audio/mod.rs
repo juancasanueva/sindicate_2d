@@ -1,5 +1,5 @@
-//! Game audio: synthesized one-shots played where things happen, plus rain
-//! and siren loops.
+//! Game audio: synthesized one-shots played where things happen, plus rain,
+//! siren and helicopter rotor loops.
 
 pub mod synth;
 
@@ -8,6 +8,7 @@ use bevy::prelude::*;
 
 use crate::crime::Heat;
 use crate::game::GameSet;
+use crate::heli::Helicopter;
 use crate::player::Player;
 use crate::stacking::render::WorldPos;
 use crate::vehicle::PoliceDriver;
@@ -22,7 +23,7 @@ impl Plugin for SoundPlugin {
         app.init_resource::<Sounds>()
             .add_message::<Sfx>()
             .add_systems(Startup, start_loops)
-            .add_systems(Update, (play_sfx, siren_volume).in_set(GameSet::Present));
+            .add_systems(Update, (play_sfx, siren_volume, rotor_volume).in_set(GameSet::Present));
     }
 }
 
@@ -49,6 +50,7 @@ pub struct Sounds {
     crash: Handle<AudioSource>,
     explosion: Handle<AudioSource>,
     siren: Handle<AudioSource>,
+    rotor: Handle<AudioSource>,
     rain: Handle<AudioSource>,
 }
 
@@ -62,6 +64,7 @@ impl FromWorld for Sounds {
             crash: add(synth::crash()),
             explosion: add(synth::explosion()),
             siren: add(synth::siren()),
+            rotor: add(synth::rotor()),
             rain: add(synth::rain()),
         }
     }
@@ -71,12 +74,21 @@ impl FromWorld for Sounds {
 #[derive(Component)]
 struct SirenLoop;
 
+/// The rotor loop; its volume follows the helicopter.
+#[derive(Component)]
+struct RotorLoop;
+
 fn start_loops(mut commands: Commands, sounds: Res<Sounds>) {
     commands.spawn((AudioPlayer::new(sounds.rain.clone()), PlaybackSettings::LOOP.with_volume(Volume::Linear(0.35))));
     commands.spawn((
         AudioPlayer::new(sounds.siren.clone()),
         PlaybackSettings::LOOP.with_volume(Volume::Linear(0.0)),
         SirenLoop,
+    ));
+    commands.spawn((
+        AudioPlayer::new(sounds.rotor.clone()),
+        PlaybackSettings::LOOP.with_volume(Volume::Linear(0.0)),
+        RotorLoop,
     ));
 }
 
@@ -115,6 +127,19 @@ fn siren_volume(
     let nearest = police.iter().map(|p| p.0.distance(listener.0)).fold(f32::INFINITY, f32::min);
     let volume = if heat.level > 0.0 { 0.45 * falloff(nearest) } else { 0.0 };
     for mut sink in &mut siren {
+        sink.set_volume(Volume::Linear(volume));
+    }
+}
+
+fn rotor_volume(
+    listener: Single<&WorldPos, With<Player>>,
+    helis: Query<&Helicopter>,
+    mut rotor: Query<&mut AudioSink, With<RotorLoop>>,
+) {
+    // Heard from further than street sounds: it is overhead.
+    let nearest = helis.iter().map(|h| h.ground.distance(listener.0)).fold(f32::INFINITY, f32::min);
+    let volume = 0.55 * falloff(nearest * 0.6);
+    for mut sink in &mut rotor {
         sink.set_volume(Volume::Linear(volume));
     }
 }

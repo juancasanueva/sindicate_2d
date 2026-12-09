@@ -8,6 +8,7 @@ pub mod combat;
 pub mod crime;
 pub mod debug;
 pub mod game;
+pub mod heli;
 pub mod hud;
 pub mod jobs;
 pub mod player;

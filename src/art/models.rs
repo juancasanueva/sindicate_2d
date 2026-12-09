@@ -355,6 +355,120 @@ pub fn vest() -> VoxelModel {
     m
 }
 
+/// Helicopter footprint in voxels, rotor disc included (39 x 56 world units).
+/// The body is drawn in design units 1.4 times smaller, then scaled up.
+pub const HELI_W: usize = 78;
+pub const HELI_D: usize = 112;
+pub const HELI_H: usize = 34;
+const HELI_SCALE: f32 = 1.4;
+/// Layer of the main rotor blades, just over the hub.
+pub const ROTOR_Z: usize = 32;
+/// Frames of the turning rotor; a four-blade rotor looks the same after a
+/// quarter turn, so the frames step it by 22.5 degrees.
+pub const ROTOR_FRAMES: usize = 4;
+
+/// A copy of `m` resized to `w` x `d` x `h` voxels, nearest sampling.
+fn resized(m: &VoxelModel, w: usize, d: usize, h: usize) -> VoxelModel {
+    let mut out = VoxelModel::new(w, d, h);
+    let src = |t: usize, from: usize, to: usize| (((t as f32 + 0.5) * from as f32 / to as f32) as usize).min(from - 1);
+    for z in 0..h {
+        for y in 0..d {
+            for x in 0..w {
+                out.set(x as i32, y as i32, z as i32, m.get(src(x, m.w, w), src(y, m.d, d), src(z, m.h, h)));
+            }
+        }
+    }
+    out
+}
+
+/// A police helicopter facing +y: cabin with a glass nose, tail boom and fin,
+/// skids, a searchlight under the nose. `frame` turns the main and tail rotors.
+pub fn helicopter(frame: usize) -> VoxelModel {
+    let body = helicopter_body(frame);
+    let mut m = resized(&body, HELI_W, HELI_D, HELI_H);
+    // Main rotor: four blades through the hub, turned by the frame, drawn at
+    // full resolution so they stay thin.
+    const BLADE: Voxel = Voxel::solid(132, 138, 156);
+    const TIP: Voxel = Voxel::solid(200, 70, 60);
+    let angle = (frame % ROTOR_FRAMES) as f32 * std::f32::consts::FRAC_PI_2 / ROTOR_FRAMES as f32;
+    let hub = bevy::math::Vec2::new(28.0, 51.0) * HELI_SCALE - 0.5;
+    let reach = 27.0 * HELI_SCALE;
+    for blade in 0..4 {
+        let along = bevy::math::Vec2::from_angle(angle + blade as f32 * std::f32::consts::FRAC_PI_2);
+        let mut t = 0.0;
+        while t <= reach {
+            for s in [-0.7, 0.0, 0.7] {
+                let p = hub + along * t + along.perp() * s;
+                let color = if t > reach - 3.0 { TIP } else { BLADE };
+                m.set(p.x.round() as i32, p.y.round() as i32, ROTOR_Z as i32, Some(color));
+            }
+            t += 0.5;
+        }
+    }
+    m
+}
+
+/// The helicopter without its main rotor, in design units.
+fn helicopter_body(frame: usize) -> VoxelModel {
+    use palette::*;
+    const BODY: Voxel = Voxel::solid(34, 40, 60);
+    const BELLY: Voxel = Voxel::solid(24, 28, 40);
+    const SKID: Voxel = Voxel::solid(70, 74, 86);
+    const BLADE: Voxel = Voxel::solid(120, 126, 142);
+    const STRIPE: Voxel = Voxel::glow(60, 110, 255);
+    const NAV_RED: Voxel = Voxel::glow(255, 50, 60);
+    const NAV_GREEN: Voxel = Voxel::glow(70, 255, 120);
+    const STROBE: Voxel = Voxel::glow(255, 255, 255);
+    const LAMP: Voxel = Voxel::glow(225, 236, 255);
+    let mut m = VoxelModel::new(56, 80, 24);
+
+    // Skids on struts.
+    for (x, strut) in [(18, (18, 21)), (36, (34, 37))] {
+        m.fill(x, x + 1, 40, 70, 0, 0, SKID);
+        m.fill(x, x + 1, 71, 71, 1, 1, SKID);
+        for y in [46, 63] {
+            m.fill(strut.0, strut.1, y, y + 1, 1, 4, SKID);
+        }
+    }
+    // Cabin: belly, body, a white stripe, the rounded glass nose.
+    m.fill(22, 33, 42, 66, 4, 5, BELLY);
+    m.fill(21, 34, 42, 64, 6, 14, BODY);
+    m.fill(21, 34, 42, 58, 8, 8, POLICE_WHITE);
+    m.fill(21, 34, 42, 58, 7, 7, STRIPE);
+    m.fill(22, 33, 65, 68, 5, 13, BODY);
+    m.fill(24, 31, 69, 71, 6, 11, BODY);
+    m.fill(22, 33, 59, 68, 10, 14, GLASS);
+    m.fill(24, 31, 69, 71, 9, 11, GLASS);
+    m.fill(24, 31, 63, 67, 14, 14, GLASS_SHINE);
+    m.fill(21, 21, 48, 56, 10, 13, GLASS);
+    m.fill(34, 34, 48, 56, 10, 13, GLASS);
+    m.fill(22, 33, 42, 58, 15, 15, POLICE_WHITE);
+    // Engine housing, mast and hub.
+    m.fill(24, 31, 42, 56, 16, 18, BODY);
+    m.fill(25, 30, 40, 44, 15, 17, BELLY);
+    m.fill(27, 28, 49, 52, 19, 21, SKID);
+    m.fill(26, 29, 49, 52, 22, 22, BELLY);
+    // Searchlight under the nose, navigation lights on the sides.
+    m.fill(26, 29, 66, 68, 3, 4, LAMP);
+    m.fill(20, 20, 52, 53, 12, 13, NAV_RED);
+    m.fill(35, 35, 52, 53, 12, 13, NAV_GREEN);
+    // Tail boom, stabilizer, fin with a strobe.
+    m.fill(26, 29, 20, 41, 10, 13, BODY);
+    m.fill(27, 28, 4, 19, 11, 12, BODY);
+    m.fill(21, 34, 14, 16, 11, 11, BODY);
+    m.fill(27, 28, 3, 9, 13, 21, BODY);
+    m.fill(27, 28, 8, 9, 13, 21, POLICE_WHITE);
+    m.set(27, 4, 22, Some(STROBE));
+    m.set(28, 4, 22, Some(STROBE));
+    // Tail rotor on the right of the fin, upright or level by turns.
+    if frame.is_multiple_of(2) {
+        m.fill(29, 29, 5, 6, 12, 22, BLADE);
+    } else {
+        m.fill(29, 29, 1, 10, 16, 17, BLADE);
+    }
+    m
+}
+
 /// A box building with lit windows on every wall, a roof parapet, rooftop
 /// clutter, and on the street side (+y) sometimes a neon strip.
 pub fn building(w: usize, d: usize, floors: usize, rng: &mut Rng) -> VoxelModel {
@@ -517,6 +631,30 @@ mod tests {
             }
         }
         assert!(signs > 0);
+    }
+
+    #[test]
+    fn helicopter_rotor_frames_share_one_size_and_turn() {
+        let frames: Vec<_> = (0..ROTOR_FRAMES).map(|f| helicopter(f).to_slice_sheet()).collect();
+        assert!(frames.iter().all(|s| (s.w, s.h, s.count) == (HELI_W, HELI_D, HELI_H)));
+        for pair in frames.windows(2) {
+            assert_ne!(pair[0], pair[1]);
+        }
+        let cells = |m: &VoxelModel, z: usize| -> Vec<(usize, usize)> {
+            (0..m.d).flat_map(|y| (0..m.w).map(move |x| (x, y))).filter(|&(x, y)| m.get(x, y, z).is_some()).collect()
+        };
+        // The blades reach well past the cabin (about 20 voxels wide) and stay inside the model.
+        for f in 0..ROTOR_FRAMES {
+            let blade = cells(&helicopter(f), ROTOR_Z);
+            let span = |pick: fn(&(usize, usize)) -> usize| blade.iter().map(pick).max().unwrap() - blade.iter().map(pick).min().unwrap();
+            assert!(span(|p| p.0).max(span(|p| p.1)) >= 60, "frame {f}");
+            assert!(blade.iter().all(|&(x, y)| x > 0 && y > 0 && x < HELI_W - 1 && y < HELI_D - 1), "frame {f} clipped");
+        }
+        // The searchlight is under the nose, at the front (+y); the tail fin at the back.
+        let heli = helicopter(0);
+        let lamp = (0..8).flat_map(|z| cells(&heli, z).into_iter().map(move |c| (c, z))).filter(|((x, y), z)| heli.get(*x, *y, *z).is_some_and(|v| v.emissive)).map(|((_, y), _)| y);
+        assert!(lamp.min().unwrap() > HELI_D * 3 / 4);
+        assert!(cells(&heli, 26).iter().any(|&(_, y)| y < HELI_D / 5), "the tail fin stands at the back");
     }
 
     #[test]

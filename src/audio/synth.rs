@@ -72,6 +72,29 @@ pub fn siren() -> Vec<f32> {
         .collect()
 }
 
+/// Helicopter rotor: a thump per blade pass over a low turbine whine, one
+/// seamless loop (whole numbers of thumps and whine cycles).
+pub fn rotor() -> Vec<f32> {
+    const PASSES: usize = 22;
+    let len = seconds(2.0);
+    let period = len / PASSES;
+    let len = period * PASSES;
+    let mut rng = Rng::new(17);
+    let mut low = 0.0f32;
+    (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let p = (i % period) as f32 / period as f32;
+            // Each thump rises fast and has died away by the next one.
+            let env = (p * 12.0).min(1.0) * (1.0 - p).powi(4);
+            low += (rng.range_f32(-1.0, 1.0) - low) * 0.12;
+            let thump = (TAU * 55.0 * p * period as f32 / RATE as f32).sin() * 0.8 + low * 1.6;
+            let whine = (TAU * (len as f32 / RATE as f32 * 410.0).round() / (len as f32 / RATE as f32) * t).sin() * 0.04;
+            ((thump * env) * 1.6).tanh() * 0.6 + whine
+        })
+        .collect()
+}
+
 /// Steady rain hiss with droplet ticks; crossfaded so it loops without a seam.
 pub fn rain() -> Vec<f32> {
     let (len, fade) = (seconds(4.0), seconds(0.5));
@@ -162,7 +185,7 @@ mod tests {
 
     #[test]
     fn every_sound_stays_in_range_and_is_audible() {
-        for (name, s) in [("horn", horn()), ("siren", siren()), ("rain", rain()), ("gunshot", gunshot()), ("crash", crash()), ("explosion", explosion())] {
+        for (name, s) in [("horn", horn()), ("siren", siren()), ("rain", rain()), ("rotor", rotor()), ("gunshot", gunshot()), ("crash", crash()), ("explosion", explosion())] {
             assert!(!s.is_empty(), "{name}");
             assert!(s.iter().all(|x| x.abs() <= 1.0), "{name} clips");
             assert!(s.iter().any(|x| x.abs() > 0.1), "{name} is silent");
@@ -178,7 +201,7 @@ mod tests {
 
     #[test]
     fn loops_have_no_seam() {
-        for s in [siren(), rain()] {
+        for s in [siren(), rain(), rotor()] {
             let max_step = s.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
             let seam = (s[0] - s[s.len() - 1]).abs();
             assert!(seam <= max_step * 1.5, "seam {seam} vs step {max_step}");
