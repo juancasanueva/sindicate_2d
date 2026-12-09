@@ -1,6 +1,6 @@
 //! The police helicopter at five stars: it flies in, hovers over a searchlight
 //! that chases the player, and while the player is in the light the heat
-//! can't cool down.
+//! can't cool down. A rocket brings it down in flames.
 
 use std::sync::Arc;
 
@@ -14,6 +14,7 @@ use crate::player::Player;
 use crate::projection::{self, PPU, z};
 use crate::stacking::render::{Depth, DynamicStack, Heading, WorldPos, dynamic_stack};
 use crate::stacking::sheet::SliceSheet;
+use crate::vehicle::damage::{Blasts, Explosion};
 
 /// Above this heat (five stars) the helicopter comes.
 pub const HELI_HEAT: f32 = 4.0;
@@ -26,7 +27,12 @@ const HELI_SPEED: f32 = 240.0;
 const ARRIVE_FROM: f32 = 500.0;
 const LEAVE_AT: f32 = 750.0;
 /// Screen pixels (zoom 1) between the helicopter and its shadow.
-const ALTITUDE: f32 = 92.0;
+pub const ALTITUDE: f32 = 92.0;
+/// Seconds from a rocket hit until the wreck hits the ground.
+pub const CRASH_TIME: f32 = 1.6;
+/// Seconds before another helicopter comes after one is shot down.
+pub const REPLACE_AFTER: f32 = 40.0;
+const CRASH_BLAST: f32 = 62.0;
 /// Screen pixels the helicopter hovers below (south of) its spot, so it hangs
 /// over the lit ground rather than on top of it.
 const HOVER: f32 = 34.0;
@@ -45,6 +51,7 @@ pub struct HeliPlugin;
 impl Plugin for HeliPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HeliArt>()
+            .init_resource::<HeliDowned>()
             .add_systems(Update, (call_helicopter, fly_helicopter).chain().in_set(GameSet::Rules));
     }
 }
@@ -60,7 +67,31 @@ pub struct Helicopter {
     shadow: Entity,
     light: Entity,
     beam: Entity,
+    /// Seconds left until it hits the ground, once shot down.
+    falling: Option<f32>,
 }
+
+impl Helicopter {
+    /// Hit by a rocket: it starts coming down.
+    pub fn shoot_down(&mut self) {
+        self.falling.get_or_insert(CRASH_TIME);
+    }
+
+    pub fn falling(&self) -> bool {
+        self.falling.is_some()
+    }
+}
+
+/// Screen height of a falling helicopter with `left` seconds to go: it drops
+/// slowly at first, then faster, and is on the ground at 0.
+pub fn crash_altitude(left: f32) -> f32 {
+    let fallen = 1.0 - (left / CRASH_TIME).clamp(0.0, 1.0);
+    ALTITUDE * (1.0 - fallen * fallen)
+}
+
+/// Seconds before a new helicopter can be called after one was shot down.
+#[derive(Resource, Default)]
+pub struct HeliDowned(pub f32);
 
 /// A searchlight pool on the ground (its `WorldPos` is the center).
 #[derive(Component)]
@@ -121,8 +152,11 @@ fn screen_up(pixels: f32) -> Vec2 {
     projection::from_screen(Vec2::new(0.0, pixels))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_helicopter(
     mut commands: Commands,
+    time: Res<Time>,
+    mut downed: ResMut<HeliDowned>,
     heat: Res<Heat>,
     art: Res<HeliArt>,
     mut images: ResMut<Assets<Image>>,
@@ -130,7 +164,8 @@ fn call_helicopter(
     player: Single<&WorldPos, With<Player>>,
     helis: Query<(), With<Helicopter>>,
 ) {
-    if heat.level <= HELI_HEAT || !helis.is_empty() {
+    downed.0 = (downed.0 - dt(&time)).max(0.0);
+    if heat.level <= HELI_HEAT || !helis.is_empty() || downed.0 > 0.0 {
         return;
     }
     let ground = player.0 + Vec2::from_angle(rng.0.range_f32(0.0, std::f32::consts::TAU)) * ARRIVE_FROM;
@@ -159,7 +194,7 @@ fn call_helicopter(
     let heli = commands
         .spawn((
             dynamic_stack(&mut images, art.frames.clone(), ground + screen_up(ALTITUDE), heading),
-            Helicopter { ground, spot: ground, shadow, light, beam },
+            Helicopter { ground, spot: ground, shadow, light, beam, falling: None },
             Name::new("helicopter"),
         ))
         .id();
@@ -169,11 +204,14 @@ fn call_helicopter(
 
 type HeliParts = (&'static mut WorldPos, Option<&'static mut Searchlight>, &'static mut Visibility);
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn fly_helicopter(
     mut commands: Commands,
     time: Res<Time>,
     heat: Res<Heat>,
+    mut rng: ResMut<GameRng>,
+    mut downed: ResMut<HeliDowned>,
+    mut blasts: Blasts,
     player: Single<&WorldPos, With<Player>>,
     mut helis: Query<(Entity, &mut Helicopter, &mut WorldPos, &mut Heading, &mut DynamicStack), Without<Player>>,
     mut parts: Query<HeliParts, (Without<Helicopter>, Without<Player>, Without<SearchBeam>)>,
@@ -182,6 +220,40 @@ fn fly_helicopter(
     let dt = dt(&time);
     let player = player.0;
     for (entity, mut heli, mut pos, mut heading, mut stack) in &mut helis {
+        if let Some(left) = heli.falling.as_mut() {
+            *left -= dt;
+            let left = *left;
+            // Spinning down, drifting the way it faces, light out, trailing smoke.
+            heading.0 += 6.0 * dt;
+            heli.ground += Vec2::from_angle(heading.0) * 30.0 * dt;
+            let ground = heli.ground;
+            heli.spot = ground;
+            pos.0 = ground + screen_up(crash_altitude(left));
+            stack.frame = (time.elapsed_secs() * ROTOR_FPS * 0.5) as usize % models::ROTOR_FRAMES;
+            if let Ok((mut shadow, _, _)) = parts.get_mut(heli.shadow) {
+                shadow.0 = ground;
+            }
+            if let Ok((_, Some(mut light), mut visibility)) = parts.get_mut(heli.light) {
+                light.on = false;
+                *visibility = Visibility::Hidden;
+            }
+            if let Ok((_, mut visibility)) = beams.get_mut(heli.beam) {
+                *visibility = Visibility::Hidden;
+            }
+            if rng.0.chance(40.0 * dt) {
+                let at = projection::to_screen(pos.0) + Vec2::new(rng.0.range_f32(-8.0, 8.0), rng.0.range_f32(4.0, 14.0));
+                blasts.puff(&mut commands, at, rng.0.range_f32(0.12, 0.3), Vec2::new(rng.0.range_f32(-6.0, 6.0), 18.0));
+            }
+            if left <= 0.0 {
+                for part in [entity, heli.shadow, heli.light, heli.beam] {
+                    commands.entity(part).despawn();
+                }
+                blasts.set_off(&mut commands, &mut rng.0, Explosion { pos: ground, radius: CRASH_BLAST, car: None }, 1.0);
+                downed.0 = REPLACE_AFTER;
+                info!("helicopter: shot down, crashed at {ground:.0}");
+            }
+            continue;
+        }
         let leaving = heat.level < CALL_OFF_HEAT;
         if leaving && heli.ground.distance(player) > LEAVE_AT {
             for part in [entity, heli.shadow, heli.light, heli.beam] {
@@ -271,6 +343,16 @@ mod tests {
         assert!((turn_toward(3.0, -3.0, 1.0) - (3.0 + (std::f32::consts::TAU - 6.0))).abs() < 1e-5);
         assert!((turn_toward(0.0, 2.0, 0.5) - 0.5).abs() < 1e-5);
         assert!((turn_toward(0.0, 0.2, 0.5) - 0.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_shot_down_helicopter_falls_faster_and_faster_to_the_ground() {
+        assert_eq!(crash_altitude(CRASH_TIME), ALTITUDE);
+        assert_eq!(crash_altitude(0.0), 0.0);
+        assert_eq!(crash_altitude(-1.0), 0.0);
+        let steps: Vec<f32> = (0..=8).map(|i| crash_altitude(CRASH_TIME * (1.0 - i as f32 / 8.0))).collect();
+        let drops: Vec<f32> = steps.windows(2).map(|w| w[0] - w[1]).collect();
+        assert!(drops.windows(2).all(|d| d[1] > d[0]), "{drops:?}");
     }
 
     #[test]

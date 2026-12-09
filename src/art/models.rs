@@ -206,10 +206,12 @@ pub enum Pose {
     StepRight,
     /// Knocked down, lying on the ground.
     Down,
+    /// Thrown through the air: on the back, arms flung up and legs kicked out.
+    Flail,
 }
 
 /// Frame order used by every person stack.
-pub const PERSON_POSES: [Pose; 4] = [Pose::Stand, Pose::StepLeft, Pose::StepRight, Pose::Down];
+pub const PERSON_POSES: [Pose; 5] = [Pose::Stand, Pose::StepLeft, Pose::StepRight, Pose::Down, Pose::Flail];
 
 pub fn person(look: Look, pose: Pose) -> VoxelModel {
     use palette::*;
@@ -225,6 +227,24 @@ pub fn person(look: Look, pose: Pose) -> VoxelModel {
         m.fill(10, 11, cy - 1, cy + 5, 0, 1, look.shirt);
         m.fill(4, 7, cy + 7, cy + 11, 0, 3, look.skin);
         m.fill(4, 7, cy + 11, cy + 11, 0, 3, look.hair);
+        return m;
+    }
+    if pose == Pose::Flail {
+        // Torso and head flat, limbs flung up and out: arms reach past the
+        // head, legs kick up and apart behind.
+        m.fill(2, 9, cy - 2, cy + 5, 2, 5, look.shirt);
+        m.fill(4, 7, cy + 6, cy + 9, 2, 6, look.skin);
+        m.fill(4, 7, cy + 10, cy + 10, 2, 6, look.hair);
+        for (x0, x1) in [(0, 1), (10, 11)] {
+            m.fill(x0, x1, cy + 3, cy + 5, 4, 9, look.shirt);
+            m.fill(x0, x1, cy + 6, cy + 9, 9, 11, look.shirt);
+            m.fill(x0, x1, cy + 10, cy + 11, 10, 12, look.skin);
+        }
+        for (x0, x1, shoe) in [(1, 3, 1), (8, 10, 9)] {
+            m.fill(x0, x1, cy - 7, cy - 3, 3, 7, look.pants);
+            m.fill(x0, x1, cy - 11, cy - 8, 7, 10, look.pants);
+            m.fill(shoe, shoe + 1, cy - 13, cy - 12, 9, 11, SHOES);
+        }
         return m;
     }
     let (left, right) = match pose {
@@ -352,6 +372,28 @@ pub fn vest() -> VoxelModel {
     m.fill(0, 11, 3, 3, 3, 3, STRAP);
     m.fill(0, 11, 8, 8, 3, 3, STRAP);
     m.fill(2, 9, 5, 6, 3, 3, Voxel::glow(255, 200, 90));
+    m
+}
+
+/// A weapon cache: a wooden crate with steel bands and a glowing `accent`
+/// stripe round the lid, so it can be spotted down the street.
+pub fn cache_crate(accent: Voxel) -> VoxelModel {
+    const WOOD: Voxel = Voxel::solid(104, 84, 52);
+    const WOOD_DARK: Voxel = Voxel::solid(70, 54, 34);
+    const BAND: Voxel = Voxel::solid(60, 64, 76);
+    let mut m = VoxelModel::new(16, 12, 10);
+    m.fill(0, 15, 0, 11, 0, 7, WOOD);
+    for x in [3, 7, 11] {
+        m.fill(x, x, 0, 11, 0, 7, WOOD_DARK);
+    }
+    m.fill(0, 15, 0, 11, 1, 1, BAND);
+    m.fill(0, 15, 0, 11, 6, 6, BAND);
+    m.fill(0, 15, 0, 11, 8, 8, WOOD_DARK);
+    m.fill(0, 15, 0, 0, 7, 8, accent);
+    m.fill(0, 15, 11, 11, 7, 8, accent);
+    m.fill(0, 0, 0, 11, 7, 8, accent);
+    m.fill(15, 15, 0, 11, 7, 8, accent);
+    m.fill(5, 10, 4, 7, 9, 9, accent);
     m
 }
 
@@ -604,6 +646,10 @@ mod tests {
         assert_ne!(poses[0], poses[1]);
         assert_ne!(poses[1], poses[2]);
         assert_ne!(poses[0], poses[3]);
+        // The airborne pose is its own frame, unlike lying down or standing.
+        assert_eq!(PERSON_POSES[4], Pose::Flail);
+        assert_ne!(poses[4], poses[3]);
+        assert_ne!(poses[4], poses[0]);
     }
 
     #[test]

@@ -1,15 +1,18 @@
 //! The player's guns and gear: a few weapons switched with Q, ammo, body
-//! armour, and the guns and vests that downed police leave behind.
+//! armour, the guns and vests that downed police leave behind, and weapon
+//! caches with rockets and grenades.
 
 use bevy::prelude::*;
 
 use super::{Downed, Health, Knocked, MAX_ARMOUR};
 use crate::art::{models, textures};
+use crate::city::City;
 use crate::game::{GameRng, dt};
 use crate::hud::Toast;
 use crate::player::Player;
 use crate::projection::z;
 use crate::stacking::render::{Baked, WorldPos, bake, static_sprite};
+use crate::stacking::sheet::Voxel;
 use crate::util::rng::Rng;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +20,10 @@ pub enum Weapon {
     Pistol,
     Smg,
     Shotgun,
+    /// Fires a rocket that explodes on whatever it hits.
+    Rocket,
+    /// Throws a grenade in an arc; it goes off after its fuse.
+    Grenade,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +46,9 @@ impl Weapon {
             Weapon::Pistol => WeaponSpec { name: "PISTOL", interval: 0.28, damage: 34.0, pellets: 1, spread: 0.02, range: 230.0, max_ammo: 120 },
             Weapon::Smg => WeaponSpec { name: "SMG", interval: 0.09, damage: 18.0, pellets: 1, spread: 0.09, range: 200.0, max_ammo: 300 },
             Weapon::Shotgun => WeaponSpec { name: "SHOTGUN", interval: 0.8, damage: 22.0, pellets: 6, spread: 0.26, range: 120.0, max_ammo: 40 },
+            // Explosives do their damage through the blast, not the shot.
+            Weapon::Rocket => WeaponSpec { name: "ROCKETS", interval: 1.2, damage: 0.0, pellets: 1, spread: 0.0, range: 320.0, max_ammo: 4 },
+            Weapon::Grenade => WeaponSpec { name: "GRENADES", interval: 0.8, damage: 0.0, pellets: 1, spread: 0.0, range: super::explosives::THROW_RANGE, max_ammo: 6 },
         }
     }
 }
@@ -121,7 +131,15 @@ pub struct PickupArt {
     shotgun: Baked,
     vest: Baked,
     glow: Handle<Image>,
+    rocket_crate: Baked,
+    grenade_crate: Baked,
+    rocket_glow: Handle<Image>,
+    grenade_glow: Handle<Image>,
 }
+
+/// Rocket and grenade crates glow in these colors.
+const ROCKET_ACCENT: Voxel = Voxel::glow(255, 120, 40);
+const GRENADE_ACCENT: Voxel = Voxel::glow(110, 255, 90);
 
 impl FromWorld for PickupArt {
     fn from_world(world: &mut World) -> Self {
@@ -131,7 +149,11 @@ impl FromWorld for PickupArt {
             smg: bake_model(models::gun(14, models::palette::NEON[1])),
             shotgun: bake_model(models::gun(20, models::palette::NEON[2])),
             vest: bake_model(models::vest()),
+            rocket_crate: bake_model(models::cache_crate(ROCKET_ACCENT)),
+            grenade_crate: bake_model(models::cache_crate(GRENADE_ACCENT)),
             glow: images.add(textures::light_pool(9.0, [255, 210, 140], 0.5).to_image()),
+            rocket_glow: images.add(textures::light_pool(30.0, [255, 130, 50], 0.7).to_image()),
+            grenade_glow: images.add(textures::light_pool(30.0, [120, 255, 100], 0.6).to_image()),
         }
     }
 }
@@ -178,6 +200,91 @@ pub fn spawn_pickup(commands: &mut Commands, art: &PickupArt, pickup: Pickup, at
         Sprite::from_image(art.glow.clone()),
         Transform::from_xyz(0.0, 0.0, z::UNDER_OBJECTS),
     ));
+}
+
+/// Seconds before a cache that was taken is stocked again.
+pub const CACHE_RESPAWN: f32 = 60.0;
+const CACHE_REACH: f32 = 10.0;
+
+/// A weapon cache on the sidewalk. Walking over it takes what it holds; it
+/// is stocked again `CACHE_RESPAWN` seconds later.
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+pub struct Cache {
+    pub weapon: Weapon,
+    pub ammo: u32,
+    /// Seconds until it is stocked again; 0 while stocked.
+    pub empty_for: f32,
+}
+
+impl Cache {
+    pub fn new(rockets: bool) -> Self {
+        if rockets {
+            Self { weapon: Weapon::Rocket, ammo: 3, empty_for: 0.0 }
+        } else {
+            Self { weapon: Weapon::Grenade, ammo: 4, empty_for: 0.0 }
+        }
+    }
+
+    pub fn stocked(&self) -> bool {
+        self.empty_for <= 0.0
+    }
+
+    /// Empties the cache and returns what it held, if it was stocked.
+    pub fn take(&mut self) -> Option<(Weapon, u32)> {
+        self.stocked().then(|| {
+            self.empty_for = CACHE_RESPAWN;
+            (self.weapon, self.ammo)
+        })
+    }
+
+    /// Advances the restock timer; true on the tick it is stocked again.
+    pub fn tick(&mut self, dt: f32) -> bool {
+        if self.stocked() {
+            return false;
+        }
+        self.empty_for -= dt;
+        self.stocked()
+    }
+}
+
+/// Puts a crate at every cache spot of the city.
+pub fn spawn_caches(mut commands: Commands, art: Res<PickupArt>, city: Res<City>) {
+    for spot in &city.0.caches {
+        let (baked, glow) = if spot.rockets { (&art.rocket_crate, &art.rocket_glow) } else { (&art.grenade_crate, &art.grenade_glow) };
+        commands.spawn((static_sprite(baked, spot.pos), Cache::new(spot.rockets), Name::new("weapon cache"))).with_child((
+            Sprite::from_image(glow.clone()),
+            Transform::from_xyz(0.0, 0.0, z::UNDER_OBJECTS),
+        ));
+    }
+}
+
+pub fn collect_caches(
+    time: Res<Time>,
+    downed: Res<Downed>,
+    mut toast: ResMut<Toast>,
+    player: Single<(&Player, &WorldPos, &mut Arsenal)>,
+    mut caches: Query<(&WorldPos, &mut Cache, &mut Visibility), Without<Player>>,
+) {
+    let (player, pos, mut arsenal) = player.into_inner();
+    let can_take = player.driving.is_none() && downed.0.is_none();
+    for (at, mut cache, mut visibility) in &mut caches {
+        if cache.tick(dt(&time)) {
+            *visibility = Visibility::Inherited;
+        }
+        if !can_take || !cache.stocked() || at.0.distance(pos.0) > CACHE_REACH {
+            continue;
+        }
+        // Full up: leave it for later.
+        let taken = arsenal.add(cache.weapon, cache.ammo);
+        if taken == 0 {
+            toast.show_once("Can't carry any more.");
+            continue;
+        }
+        cache.take();
+        *visibility = Visibility::Hidden;
+        toast.show(format!("{} +{taken}", cache.weapon.spec().name));
+        info!("cache: took {} x{taken} at {:.0}", cache.weapon.spec().name, at.0);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -267,6 +374,37 @@ mod tests {
         }
         let shot = pellet_dirs(dir, &Weapon::Shotgun.spec(), &mut rng);
         assert!(shot.windows(2).any(|w| w[0] != w[1]), "a shotgun spreads");
+    }
+
+    #[test]
+    fn explosives_join_the_q_cycle_only_once_carried() {
+        let mut arsenal = Arsenal::starting();
+        assert_eq!(arsenal.add(Weapon::Rocket, 10), Weapon::Rocket.spec().max_ammo, "few rockets fit");
+        arsenal.add(Weapon::Grenade, 2);
+        let seen: Vec<_> = (0..3).map(|_| {
+            arsenal.cycle();
+            arsenal.current()
+        }).collect();
+        assert_eq!(seen, [(Weapon::Rocket, 4), (Weapon::Grenade, 2), (Weapon::Pistol, Arsenal::START_AMMO)]);
+        assert!(Weapon::Rocket.spec().interval > Weapon::Shotgun.spec().interval, "slow to reload");
+        assert_eq!(Weapon::Grenade.spec().max_ammo, 6);
+    }
+
+    #[test]
+    fn a_cache_restocks_a_minute_after_it_is_taken() {
+        let mut cache = Cache::new(true);
+        assert_eq!(cache.take(), Some((Weapon::Rocket, 3)));
+        assert_eq!(cache.take(), None, "empty right after");
+        let mut t = 0.0;
+        while !cache.tick(0.5) {
+            t += 0.5;
+            assert_eq!(cache.take(), None, "still empty at {t}");
+            assert!(t < CACHE_RESPAWN + 1.0, "never restocked");
+        }
+        assert!((t + 0.5 - CACHE_RESPAWN).abs() < 1e-3, "restocked after {t}");
+        assert!(!cache.tick(0.5), "restocks once");
+        assert_eq!(cache.take(), Some((Weapon::Rocket, 3)));
+        assert_eq!(Cache::new(false).weapon, Weapon::Grenade);
     }
 
     #[test]

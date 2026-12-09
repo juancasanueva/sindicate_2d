@@ -1,5 +1,6 @@
 //! On-foot gunplay, knockdowns, getting run over, and going down.
 
+pub mod explosives;
 pub mod police;
 pub mod ray;
 pub mod weapons;
@@ -9,7 +10,8 @@ use bevy::window::PrimaryWindow;
 
 use self::police::Officer;
 use self::ray::Target;
-use self::weapons::{Arsenal, pellet_dirs};
+use self::explosives::ExplosiveArt;
+use self::weapons::{Arsenal, Weapon, pellet_dirs};
 use crate::audio::{Sfx, Sound};
 use crate::camera::MainCamera;
 use crate::city::{City, Walls};
@@ -18,11 +20,11 @@ use crate::game::{GameRng, GameSet, dt};
 use crate::hud::Toast;
 use crate::jobs::Wallet;
 use crate::player::{Fleeing, ForceExit, Gait, Player};
-use crate::projection::{self, z};
-use crate::stacking::render::{DynamicStack, Heading, WorldPos};
+use crate::projection::{self, PPU, z};
+use crate::stacking::render::{DynamicStack, Heading, WorldPos, place_on_screen};
 use crate::street::{Panic, Pedestrian};
 use crate::util::rng::Rng;
-use crate::vehicle::physics::CIRCLE_RADIUS;
+use crate::vehicle::physics::{CIRCLE_RADIUS, circle_vs_rect};
 use crate::vehicle::damage::{Explosion, blast_falloff};
 use crate::vehicle::{Car, PlayerDriven};
 
@@ -30,6 +32,10 @@ pub const PLAYER_HP: f32 = 100.0;
 const PERSON_RADIUS: f32 = 4.0;
 /// Frame index of the lying pose in every person stack.
 const DOWN_FRAME: usize = 3;
+/// Frame index of the airborne, limbs-flung pose (`Pose::Flail`).
+const FLY_FRAME: usize = 4;
+/// Upward speed of someone knocked down by a bullet: barely a hop.
+const SHOT_UP: f32 = 20.0;
 /// Screen lift of a gun or a chest above the ground point.
 pub const CHEST: f32 = 14.0;
 const DOWN_TIME: f32 = 2.5;
@@ -41,11 +47,19 @@ impl Plugin for CombatPlugin {
         app.add_message::<ShootAt>()
             .init_resource::<Downed>()
             .init_resource::<weapons::PickupArt>()
-            .add_systems(PostStartup, arm_player)
+            .init_resource::<ExplosiveArt>()
+            .add_systems(PostStartup, (arm_player, weapons::spawn_caches))
             .add_systems(Update, (aim_with_mouse, weapons::switch_weapon).in_set(GameSet::Input))
-            .add_systems(Update, (weapons::drop_gear, weapons::collect_pickups).in_set(GameSet::Rules).after(recover))
+            .add_systems(
+                Update,
+                (weapons::drop_gear, weapons::collect_pickups, weapons::collect_caches).in_set(GameSet::Rules).after(recover),
+            )
             .add_systems(Update, police::officers_act.in_set(GameSet::Ai))
-            .add_systems(Update, (tumble, run_over).chain().in_set(GameSet::Physics))
+            .add_systems(Update, (tumble, run_over, explosives::fly_rockets, explosives::fly_grenades).chain().in_set(GameSet::Physics))
+            .add_systems(
+                Update,
+                apply_lift.in_set(GameSet::Present).after(place_on_screen).before(crate::city::sort_around_buildings),
+            )
             .add_systems(
                 Update,
                 (player_fire, police::deploy_officers, police::stand_down, blast_people, go_down, recover)
@@ -85,12 +99,83 @@ impl Health {
 #[derive(Message, Clone, Copy, Debug)]
 pub struct ShootAt(pub Vec2);
 
-/// A person knocked off their feet: slides, spins and lies down.
+/// A person knocked off their feet: thrown up by a hard hit, they fly
+/// spinning with limbs flung out, land, slide, and lie down.
 #[derive(Component, Debug)]
 pub struct Knocked {
     vel: Vec2,
     spin: f32,
     ttl: f32,
+    /// World units above the ground, and the upward speed.
+    height: f32,
+    vz: f32,
+    /// The shadow under the body while it is in the air.
+    shadow: Option<Entity>,
+}
+
+impl Knocked {
+    fn new(vel: Vec2, up: f32, spin: f32) -> Self {
+        Self { vel, spin, ttl: 30.0, height: 0.0, vz: up.max(0.0), shadow: None }
+    }
+
+    pub fn airborne(&self) -> bool {
+        self.height > 0.0 || self.vz > 0.0
+    }
+
+    /// Moves the body from `pos` for `dt`: it flies under gravity, bounces
+    /// off walls, and slides to a stop once down. Returns the new position.
+    fn step(&mut self, pos: Vec2, dt: f32, walls: &[Rect]) -> Vec2 {
+        let mut pos = pos + self.vel * dt;
+        for wall in walls {
+            if let Some((push, normal)) = circle_vs_rect(pos, 3.0, *wall) {
+                pos += push;
+                self.vel = self.vel.reflect(normal) * 0.4;
+            }
+        }
+        if self.airborne() {
+            let (height, vz, landed) = explosives::fall(self.height, self.vz, dt);
+            (self.height, self.vz) = (height, vz);
+            if landed {
+                self.vel *= 0.7;
+            }
+            self.vel *= (-0.3 * dt).exp();
+        } else {
+            self.vel *= (-4.0 * dt).exp();
+        }
+        pos
+    }
+}
+
+/// Screen pixels a sprite is drawn above its ground point (something in the air).
+#[derive(Component, Debug, Default)]
+pub struct Lift(pub f32);
+
+fn apply_lift(mut lifted: Query<(&Lift, &mut Transform)>) {
+    for (lift, mut transform) in &mut lifted {
+        transform.translation.y += lift.0;
+    }
+}
+
+/// How a blast throws a person standing at `pos`: velocity along the ground
+/// and upward speed, harder near the center; `None` out of reach.
+pub fn blast_throw(pos: Vec2, blast: &Explosion) -> Option<(Vec2, f32)> {
+    let away = pos - blast.pos;
+    let hit = blast_falloff(away.length(), blast.radius * 1.2);
+    (hit > 0.0).then(|| (away.normalize_or_zero() * (60.0 + 120.0 * hit), 40.0 + 110.0 * hit))
+}
+
+/// How hard a blast hits the player (0..=1) and whether they were inside the
+/// car that blew up (thrown out). In any other car they are safe.
+pub fn player_blast(driving: Option<Entity>, pos: Vec2, blast: &Explosion) -> (f32, bool) {
+    let inside = blast.car.is_some() && driving == blast.car;
+    let hit = if inside {
+        1.0
+    } else if driving.is_none() {
+        blast_falloff(pos.distance(blast.pos), blast.radius * 1.2)
+    } else {
+        0.0
+    };
+    (hit, inside)
 }
 
 /// Seconds left lying on the ground before the player is patched up.
@@ -129,13 +214,13 @@ fn aim_with_mouse(
     }
 }
 
-/// Knocks a person over with `vel`; they stop whatever they were doing.
-pub fn knock_down(commands: &mut Commands, entity: Entity, vel: Vec2, rng: &mut Rng) {
-    commands.entity(entity).remove::<(Pedestrian, Fleeing, Officer, Gait)>().insert(Knocked {
-        vel,
-        spin: rng.range_f32(-9.0, 9.0),
-        ttl: 30.0,
-    });
+/// Knocks a person over with `vel` along the ground and `up` speed into the
+/// air; they stop whatever they were doing.
+pub fn knock_down(commands: &mut Commands, entity: Entity, vel: Vec2, up: f32, rng: &mut Rng) {
+    commands
+        .entity(entity)
+        .remove::<(Pedestrian, Fleeing, Officer, Gait)>()
+        .insert((Knocked::new(vel, up, rng.range_f32(-9.0, 9.0)), Lift(0.0)));
 }
 
 /// Spawns a tracer line between two world points at chest height, and a flash at the muzzle.
@@ -162,7 +247,7 @@ fn player_fire(
     time: Res<Time>,
     mut cooldown: Local<f32>,
     mut requests: MessageReader<ShootAt>,
-    (downed, mut toast): (Res<Downed>, ResMut<Toast>),
+    (downed, mut toast, art): (Res<Downed>, ResMut<Toast>, Res<ExplosiveArt>),
     walls: Res<Walls>,
     mut rng: ResMut<GameRng>,
     player: Single<(&Player, &WorldPos, &mut Heading, &mut Arsenal)>,
@@ -187,6 +272,22 @@ fn player_fire(
     *cooldown = spec.interval;
     heading.0 = dir.to_angle();
     let origin = pos.0 + dir * 4.0;
+    let (offenses, panic, sfx) = &mut writers;
+    match weapon {
+        Weapon::Rocket => {
+            explosives::launch_rocket(&mut commands, &art, origin, aim, spec.range);
+            sfx.write(Sfx { sound: Sound::Launch, pos: origin, loudness: 1.0 });
+            offenses.write(Offense(0.3));
+            panic.write(Panic { pos: origin, radius: 150.0 });
+            return;
+        }
+        Weapon::Grenade => {
+            explosives::throw_grenade(&mut commands, &art, origin, aim);
+            offenses.write(Offense(0.2));
+            return;
+        }
+        _ => {}
+    }
 
     #[derive(Clone, Copy)]
     enum Hit {
@@ -200,7 +301,6 @@ fn player_fire(
     for (e, car) in &cars {
         targets.extend(car.state.circles().into_iter().map(|c| Target { id: Hit::Car(e), center: c, radius: CIRCLE_RADIUS }));
     }
-    let (offenses, panic, sfx) = &mut writers;
     let mut knocked = Vec::new();
     for pellet in pellet_dirs(dir, &spec, &mut rng.0) {
         let (distance, hit) = ray::cast(origin, pellet, spec.range, &walls.0, &targets);
@@ -210,7 +310,7 @@ fn player_fire(
                 if let Ok(mut officer) = officers.get_mut(entity) {
                     officer.hp -= spec.damage;
                     if officer.hp <= 0.0 && !knocked.contains(&entity) {
-                        knock_down(&mut commands, entity, shove, &mut rng.0);
+                        knock_down(&mut commands, entity, shove, SHOT_UP, &mut rng.0);
                         knocked.push(entity);
                     }
                 }
@@ -218,7 +318,7 @@ fn player_fire(
             }
             Some(Hit::Person(entity, false)) => {
                 if !knocked.contains(&entity) {
-                    knock_down(&mut commands, entity, shove, &mut rng.0);
+                    knock_down(&mut commands, entity, shove, SHOT_UP, &mut rng.0);
                     knocked.push(entity);
                     offenses.write(Offense(1.0));
                 }
@@ -237,30 +337,46 @@ fn player_fire(
     sfx.write(Sfx { sound: Sound::Gunshot, pos: origin, loudness: 1.0 });
 }
 
+type Body<'a> = (Entity, &'a mut Knocked, &'a mut WorldPos, &'a mut Heading, &'a mut DynamicStack, &'a mut Lift);
+
 fn tumble(
     mut commands: Commands,
     time: Res<Time>,
     walls: Res<Walls>,
-    mut bodies: Query<(Entity, &mut Knocked, &mut WorldPos, &mut Heading, &mut DynamicStack)>,
+    art: Res<ExplosiveArt>,
+    mut bodies: Query<Body>,
+    mut shadows: Query<&mut WorldPos, (With<explosives::Marker>, Without<Knocked>)>,
 ) {
     let dt = dt(&time);
-    for (entity, mut body, mut pos, mut heading, mut stack) in &mut bodies {
+    for (entity, mut body, mut pos, mut heading, mut stack, mut lift) in &mut bodies {
         body.ttl -= dt;
         if body.ttl <= 0.0 {
+            if let Some(shadow) = body.shadow.take() {
+                commands.entity(shadow).despawn();
+            }
             commands.entity(entity).despawn();
             continue;
         }
         let speed = body.vel.length();
-        pos.0 += body.vel * dt;
-        for wall in &walls.0 {
-            if let Some((push, _)) = crate::vehicle::physics::circle_vs_rect(pos.0, 3.0, *wall) {
-                pos.0 += push;
-                body.vel = body.vel.reflect(push.normalize_or_zero()) * 0.4;
+        let flying = body.airborne();
+        pos.0 = body.step(pos.0, dt, &walls.0);
+        // Spinning freely in the air, dragged round by the slide on the ground.
+        heading.0 += body.spin * if flying { 0.8 } else { (speed / 90.0).min(1.0) } * dt;
+        stack.frame = if body.airborne() { FLY_FRAME } else { DOWN_FRAME };
+        lift.0 = (body.height * PPU).round();
+        match (body.airborne() && body.height > 1.0, body.shadow) {
+            (true, None) => body.shadow = Some(commands.spawn(art.shadow_at(pos.0)).id()),
+            (true, Some(shadow)) => {
+                if let Ok(mut at) = shadows.get_mut(shadow) {
+                    at.0 = pos.0;
+                }
             }
+            (false, Some(shadow)) => {
+                commands.entity(shadow).despawn();
+                body.shadow = None;
+            }
+            (false, None) => {}
         }
-        body.vel *= (-4.0 * dt).exp();
-        heading.0 += body.spin * (speed / 90.0).min(1.0) * dt;
-        stack.frame = DOWN_FRAME;
     }
 }
 
@@ -287,7 +403,8 @@ fn run_over(
         for (entity, pos) in &people {
             if touches(pos.0) {
                 let side = (pos.0 - car.state.pos).normalize_or_zero() * 40.0;
-                knock_down(&mut commands, entity, car.state.vel * 0.8 + side, &mut rng.0);
+                // Faster cars throw people higher.
+                knock_down(&mut commands, entity, car.state.vel * 0.8 + side, (speed * 0.45).min(140.0), &mut rng.0);
                 sfx.write(Sfx { sound: Sound::Crash, pos: pos.0, loudness: 0.35 });
                 panic.write(Panic { pos: pos.0, radius: 90.0 });
                 if by_player {
@@ -303,8 +420,8 @@ fn run_over(
     }
 }
 
-/// A car blew up: people nearby are thrown down; the player on foot nearby,
-/// or still inside that car, gets hurt (and thrown out).
+/// Something blew up: people nearby are thrown through the air; the player
+/// on foot nearby, or still inside the car that blew up, gets hurt (and thrown out).
 #[allow(clippy::too_many_arguments)]
 fn blast_people(
     mut commands: Commands,
@@ -319,14 +436,11 @@ fn blast_people(
     for blast in blasts.read() {
         panic.write(Panic { pos: blast.pos, radius: 220.0 });
         for (entity, pos) in &people {
-            let away = pos.0 - blast.pos;
-            let hit = blast_falloff(away.length(), blast.radius * 1.2);
-            if hit > 0.0 {
-                knock_down(&mut commands, entity, away.normalize_or_zero() * (60.0 + 120.0 * hit), &mut rng.0);
+            if let Some((vel, up)) = blast_throw(pos.0, blast) {
+                knock_down(&mut commands, entity, vel, up, &mut rng.0);
             }
         }
-        let inside = player.driving == Some(blast.car);
-        let hit = if inside { 1.0 } else if player.driving.is_none() { blast_falloff(player_pos.0.distance(blast.pos), blast.radius * 1.2) } else { 0.0 };
+        let (hit, inside) = player_blast(player.driving, player_pos.0, blast);
         if hit > 0.0 {
             health.hurt(75.0 * hit);
         }
@@ -432,6 +546,87 @@ mod tests {
         assert_eq!((health.hp, health.armour), (75.0, 0.0), "armour gives what it has left");
         health.hurt(10.0);
         assert_eq!(health.hp, 65.0);
+    }
+
+    /// Flies a body until it has landed for good; returns the highest point.
+    fn flight(mut body: Knocked) -> f32 {
+        let mut top: f32 = 0.0;
+        let mut pos = Vec2::ZERO;
+        for _ in 0..300 {
+            pos = body.step(pos, 1.0 / 60.0, &[]);
+            top = top.max(body.height);
+        }
+        assert!(!body.airborne(), "still in the air");
+        top
+    }
+
+    #[test]
+    fn a_thrown_body_rises_then_lands_and_stays_down() {
+        let mut body = Knocked::new(Vec2::new(80.0, 0.0), 120.0, 3.0);
+        let dt = 1.0 / 60.0;
+        let mut pos = body.step(Vec2::ZERO, dt, &[]);
+        assert!(body.height > 0.0 && body.airborne(), "off the ground");
+        let mut rising = true;
+        let mut frames = 1;
+        while body.airborne() {
+            let before = body.height;
+            pos = body.step(pos, dt, &[]);
+            if body.height < before {
+                rising = false;
+            }
+            assert!(rising || body.height <= before || body.height < 5.0, "only a small bounce after the fall");
+            frames += 1;
+            assert!(frames < 200, "never landed");
+        }
+        assert!(!rising, "it came down");
+        let landed = pos;
+        for _ in 0..120 {
+            pos = body.step(pos, dt, &[]);
+            assert_eq!((body.height, body.vz), (0.0, 0.0), "stays on the ground");
+        }
+        assert!(pos.x > landed.x, "slides on after landing");
+        assert!(body.vel.length() < 1.0, "and stops");
+    }
+
+    #[test]
+    fn harder_hits_throw_higher_and_a_gunshot_keeps_them_low() {
+        let blast = Explosion { pos: Vec2::ZERO, radius: 48.0, car: None };
+        let (near_vel, near_up) = blast_throw(Vec2::new(6.0, 0.0), &blast).unwrap();
+        let (far_vel, far_up) = blast_throw(Vec2::new(40.0, 0.0), &blast).unwrap();
+        assert!(near_vel.length() > far_vel.length() && near_vel.x > 0.0);
+        let (near, far) = (flight(Knocked::new(near_vel, near_up, 0.0)), flight(Knocked::new(far_vel, far_up, 0.0)));
+        assert!(near > far && far > 0.0, "{near} vs {far}");
+        assert!(near < 45.0, "not over the rooftops: {near}");
+        let shot = flight(Knocked::new(Vec2::new(110.0, 0.0), SHOT_UP, 0.0));
+        assert!(shot < 1.0, "a gunshot barely lifts them: {shot}");
+    }
+
+    #[test]
+    fn bodies_bounce_off_walls_and_never_end_up_inside() {
+        let wall = Rect::new(30.0, -100.0, 200.0, 100.0);
+        for dt in [1.0 / 60.0, 1.0 / 30.0] {
+            let mut body = Knocked::new(Vec2::new(450.0, 60.0), 150.0, 5.0);
+            let mut pos = Vec2::ZERO;
+            for _ in 0..120 {
+                pos = body.step(pos, dt, &[wall]);
+                assert!(circle_vs_rect(pos, 2.9, wall).is_none(), "inside the wall at {pos}");
+            }
+            assert!(pos.x < 30.0, "came back off the wall: {pos}");
+        }
+    }
+
+    #[test]
+    fn an_explosion_without_a_car_still_hurts_people_and_the_player() {
+        let blast = Explosion { pos: Vec2::new(100.0, 100.0), radius: 48.0, car: None };
+        assert!(blast_throw(Vec2::new(110.0, 100.0), &blast).is_some());
+        assert!(blast_throw(Vec2::new(300.0, 100.0), &blast).is_none());
+        let (hit, inside) = player_blast(None, Vec2::new(110.0, 100.0), &blast);
+        assert!(hit > 0.5 && !inside, "on foot nearby: hurt, nothing to be thrown out of");
+        let car = Entity::from_raw_u32(5).unwrap();
+        assert_eq!(player_blast(Some(car), Vec2::new(100.0, 100.0), &blast), (0.0, false), "safe in another car");
+        // A car blowing up still throws its driver out.
+        let wreck = Explosion { car: Some(car), ..blast };
+        assert_eq!(player_blast(Some(car), Vec2::new(100.0, 100.0), &wreck), (1.0, true));
     }
 
     #[test]

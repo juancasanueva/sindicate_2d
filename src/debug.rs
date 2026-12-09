@@ -12,6 +12,9 @@
 //! - `SINDICATE_DEMO=gear` drops a downed officer's gear by the player, picks it up, switches weapon and fires.
 //! - `SINDICATE_DEMO=story` reads through Vera's lines and does her first three jobs (logged).
 //! - `SINDICATE_DEMO=boxin` sits in a car with heat up and waits for the police to box it in.
+//! - `SINDICATE_DEMO=boom` fires a rocket at a parked car, throws a grenade into a group of
+//!   people, goes to five stars and shoots the helicopter down, then takes the nearest weapon
+//!   cache (logged: launches, hits, explosions, how high the bodies fly, the cache).
 //! - `SINDICATE_DEMO=heli` drives east at five stars until a roadblock goes up ahead, stops short
 //!   of it and waits under the helicopter's searchlight (logged).
 
@@ -60,6 +63,9 @@ impl Plugin for DebugPlugin {
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("boxin") {
             app.add_systems(Update, demo_box_in.before(GameSet::Input));
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("boom") {
+            app.add_systems(Update, demo_boom.before(GameSet::Input));
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("heli") {
             app.add_systems(Update, demo_heli.before(GameSet::Input));
@@ -178,7 +184,7 @@ fn demo_gear(
     match *step {
         0 if now > 0.5 => {
             let cop = commands.spawn((WorldPos(pos.0 + Vec2::new(18.0, 0.0)), crate::combat::weapons::Cop)).id();
-            crate::combat::knock_down(&mut commands, cop, Vec2::ZERO, &mut rng.0);
+            crate::combat::knock_down(&mut commands, cop, Vec2::ZERO, 0.0, &mut rng.0);
             // Drops are random: always leave a vest too, so armour shows.
             crate::combat::weapons::spawn_pickup(&mut commands, &art, crate::combat::weapons::Pickup::Vest(50.0), pos.0 + Vec2::new(10.0, 8.0));
             *step = 1;
@@ -342,6 +348,159 @@ fn demo_heli(
                 heli.spot.distance(pos.0)
             );
         }
+    }
+}
+
+/// Where the boom demo aims: the parked car, then the middle of the crowd.
+#[derive(Default)]
+struct BoomPlan {
+    step: u32,
+    car: Vec2,
+    crowd: Vec2,
+    logged: f32,
+    highest: f32,
+    fired: f32,
+}
+
+/// Arms the player with rockets and grenades, fires a rocket at a parked
+/// car down the road, then throws a grenade into a group of bystanders.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn demo_boom(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut plan: Local<BoomPlan>,
+    mut images: ResMut<Assets<Image>>,
+    (art, walls): (Res<crate::player::PersonArt>, Res<crate::city::Walls>),
+    buildings: Query<&crate::city::Building>,
+    mut dialogue: ResMut<crate::story::Dialogue>,
+    mut shots: MessageWriter<crate::combat::ShootAt>,
+    mut blasts: MessageReader<crate::vehicle::damage::Explosion>,
+    player: Single<(&mut WorldPos, &mut crate::combat::weapons::Arsenal), With<Player>>,
+    cars: Query<&Car, (Without<crate::vehicle::TrafficDriver>, Without<crate::vehicle::PoliceDriver>, Without<Player>)>,
+    bodies: Query<&crate::combat::Lift, With<crate::combat::Knocked>>,
+    (helis, mut heat): (Query<&crate::heli::Helicopter>, ResMut<crate::crime::Heat>),
+    caches: Query<&WorldPos, (With<crate::combat::weapons::Cache>, Without<Player>)>,
+) {
+    use crate::combat::weapons::Weapon;
+    let now = time.elapsed_secs();
+    let (mut pos, mut arsenal) = player.into_inner();
+    while dialogue.line().is_some() {
+        dialogue.advance();
+    }
+    for blast in blasts.read() {
+        info!("boom demo t={now:.2}: explosion at {:.0} radius {} from a car: {}", blast.pos, blast.radius, blast.car.is_some());
+    }
+    let select = |arsenal: &mut crate::combat::weapons::Arsenal, weapon: Weapon| {
+        for _ in 0..8 {
+            if arsenal.current().0 == weapon {
+                break;
+            }
+            arsenal.cycle();
+        }
+    };
+    match plan.step {
+        0 if now > 0.5 => {
+            arsenal.add(Weapon::Rocket, 4);
+            arsenal.add(Weapon::Grenade, 6);
+            // A parked car with open ground 90 west of it for the player,
+            // and an open spot 70 from the player, clear of cars, for the crowd.
+            // No building may hide any of it from the camera.
+            let seen = |p: Vec2| {
+                let body = crate::projection::to_screen(p) + Vec2::Y * 14.0;
+                buildings.iter().all(|b| crate::city::in_front_of(b.rect, p) || !b.screen_rect.contains(body))
+            };
+            let open = |p: Vec2| seen(p) && walls.0.iter().all(|w| crate::vehicle::physics::circle_vs_rect(p, 12.0, *w).is_none());
+            let Some(car) = cars
+                .iter()
+                .map(|c| c.state.pos)
+                .filter(|&c| seen(c) && (0..=9).all(|i| open(c - Vec2::new(10.0 * i as f32, 0.0))))
+                .filter_map(|c| {
+                    let from = c - Vec2::new(90.0, 0.0);
+                    // Off the road, where traffic won't run them over first.
+                    let crowd = (0..24)
+                        .map(|i| from + Vec2::from_angle(0.8 + i as f32 * 0.2) * if i % 2 == 0 { 70.0 } else { 90.0 })
+                        .find(|&p| open(p) && !crate::city::layout::on_road(p) && cars.iter().all(|o| o.state.pos.distance(p) > 24.0))?;
+                    Some((c, crowd))
+                })
+                .min_by(|a, b| a.0.distance(pos.0).total_cmp(&b.0.distance(pos.0)))
+            else {
+                return;
+            };
+            let (car, crowd) = car;
+            plan.car = car;
+            pos.0 = car - Vec2::new(90.0, 0.0);
+            plan.crowd = crowd;
+            select(&mut arsenal, Weapon::Rocket);
+            info!("boom demo: player at {:.0}, parked car at {car:.0}, {:?}", pos.0, arsenal.current());
+            plan.step = 1;
+        }
+        1 if now > 1.0 => {
+            shots.write(crate::combat::ShootAt(plan.car));
+            plan.step = 2;
+        }
+        2 if now > 2.4 => {
+            // Six bystanders standing in a loose group.
+            for i in 0..6 {
+                let at = plan.crowd + Vec2::from_angle(i as f32 * 1.05) * if i == 0 { 0.0 } else { 9.0 };
+                let frames = art.people[i % art.people.len()].clone();
+                commands.spawn((
+                    crate::stacking::render::dynamic_stack(&mut images, frames, at, i as f32),
+                    crate::player::Gait::default(),
+                    crate::player::Fleeing { vel: Vec2::ZERO, ttl: 30.0 },
+                    Name::new("bystander"),
+                ));
+            }
+            info!("boom demo: six bystanders around {:.0}", plan.crowd);
+            plan.step = 3;
+        }
+        3 if now > 3.0 => {
+            select(&mut arsenal, Weapon::Grenade);
+            shots.write(crate::combat::ShootAt(plan.crowd));
+            info!("boom demo: {:?} in hand, throwing at the group", arsenal.current());
+            plan.step = 4;
+        }
+        // Five stars bring the helicopter; a rocket brings it down.
+        4 if now > 6.0 => {
+            heat.level = crate::crime::MAX_HEAT;
+            select(&mut arsenal, Weapon::Rocket);
+            // Cars may get in the way: keep firing (and reloading) until it goes down.
+            if helis.iter().any(|h| h.falling()) {
+                info!("boom demo t={now:.2}: the helicopter is going down");
+                plan.fired = now;
+                plan.step = 5;
+            } else if let Some(heli) = helis.iter().find(|h| h.ground.distance(pos.0) < 220.0)
+                && now - plan.fired > 1.3
+            {
+                arsenal.add(Weapon::Rocket, 1);
+                shots.write(crate::combat::ShootAt(heli.ground));
+                plan.fired = now;
+                info!("boom demo t={now:.2}: rocket at the helicopter over {:.0}", heli.ground);
+            }
+        }
+        // Then over to the nearest weapon cache, and onto it.
+        5 if now > plan.fired + 4.0 => {
+            let near = caches.iter().map(|c| c.0).min_by(|a, b| a.distance(pos.0).total_cmp(&b.distance(pos.0)));
+            if let Some(cache) = near {
+                heat.level = 0.0;
+                pos.0 = cache - Vec2::new(0.0, 16.0);
+                plan.crowd = cache;
+                info!("boom demo t={now:.2}: next to the weapon cache at {cache:.0}");
+            }
+            plan.step = 6;
+        }
+        6 if now > plan.fired + 7.0 => {
+            pos.0 = plan.crowd;
+            plan.step = 7;
+        }
+        _ => {}
+    }
+    let lifts: Vec<f32> = bodies.iter().map(|l| l.0).collect();
+    let up = lifts.iter().copied().fold(0.0, f32::max);
+    plan.highest = plan.highest.max(up);
+    if !lifts.is_empty() && now - plan.logged >= 0.1 {
+        plan.logged = now;
+        let flying = lifts.iter().filter(|l| **l > 0.0).count();
+        info!("boom demo t={now:.2}: {} down, {flying} in the air, highest now {up} px, highest so far {} px", lifts.len(), plan.highest);
     }
 }
 

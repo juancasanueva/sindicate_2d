@@ -3,11 +3,13 @@
 
 use std::sync::Arc;
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use super::{Car, CarImpact, PlayerDriven, PoliceDriver, TrafficDriver};
 use crate::art::textures;
 use crate::audio::{Sfx, Sound};
+use crate::crime::Offense;
 use crate::game::{GameRng, dt};
 use crate::hud::Toast;
 use crate::player::Player;
@@ -26,12 +28,66 @@ const DENT_SPEED: f32 = 45.0;
 /// Wrecks this far from the player are cleared away.
 const WRECK_RANGE: f32 = 900.0;
 
-/// A car blew up here. Cars, people and the player near it get hurt.
+/// Something blew up here. Cars, people and the player near it get hurt.
 #[derive(Message, Clone, Copy, Debug)]
 pub struct Explosion {
     pub pos: Vec2,
     pub radius: f32,
-    pub car: Entity,
+    /// The car that blew up, if it was one: it is not hurt again, and a
+    /// player still inside it is.
+    pub car: Option<Entity>,
+}
+
+/// Everything needed to set off an explosion from any system: the flash,
+/// smoke and boom, the `Explosion` that hurts cars and people, and heat.
+#[derive(SystemParam)]
+pub struct Blasts<'w> {
+    art: Res<'w, DamageArt>,
+    explosions: MessageWriter<'w, Explosion>,
+    sfx: MessageWriter<'w, Sfx>,
+    offenses: MessageWriter<'w, Offense>,
+}
+
+impl Blasts<'_> {
+    /// Blows up `blast`; `heat` is the heat it adds (0 when nobody is to blame).
+    pub fn set_off(&mut self, commands: &mut Commands, rng: &mut Rng, blast: Explosion, heat: f32) {
+        self.explosions.write(blast);
+        self.sfx.write(Sfx { sound: Sound::Explosion, pos: blast.pos, loudness: 1.0 });
+        if heat > 0.0 {
+            self.offenses.write(Offense(heat));
+        }
+        spawn_blast(commands, &self.art, rng, blast.pos, 0.0);
+    }
+
+    /// Only the flash, smoke and boom, `lift` screen pixels above `pos` (a
+    /// hit in the air), and `heat`: nothing on the ground is hurt.
+    pub fn flash(&mut self, commands: &mut Commands, rng: &mut Rng, pos: Vec2, lift: f32, heat: f32) {
+        self.sfx.write(Sfx { sound: Sound::Explosion, pos, loudness: 0.8 });
+        if heat > 0.0 {
+            self.offenses.write(Offense(heat));
+        }
+        spawn_blast(commands, &self.art, rng, pos, lift);
+    }
+
+    /// A small puff of smoke at a screen point (trails), `gray` 0..1.
+    pub fn puff(&self, commands: &mut Commands, at: Vec2, gray: f32, drift: Vec2) {
+        commands.spawn((
+            Sprite { image: self.art.puff.clone(), color: Color::srgba(gray, gray, gray * 1.08, 1.0), ..default() },
+            Transform::from_translation(at.extend(z::RAIN - 2.5)).with_scale(Vec3::splat(0.5)),
+            Particle { vel: drift, ttl: 0.9, life: 0.9, grow: 1.2, alpha: 0.7 },
+        ));
+    }
+}
+
+/// Damage and shove for a car at `pos` from `blast`; `None` if it is out of
+/// reach or is the car that blew up.
+pub fn car_blast(car: Entity, pos: Vec2, blast: &Explosion) -> Option<(f32, Vec2)> {
+    if blast.car == Some(car) {
+        return None;
+    }
+    let away = pos - blast.pos;
+    let hit = blast_falloff(away.length(), blast.radius * 1.3);
+    (hit > 0.0).then(|| (80.0 * hit, away.normalize_or_zero() * 160.0 * hit))
 }
 
 /// Seconds left before a burning car explodes.
@@ -188,15 +244,12 @@ pub fn ignite(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn burn_down(
     mut commands: Commands,
     time: Res<Time>,
-    art: Res<DamageArt>,
     mut rng: ResMut<GameRng>,
     mut cars: Query<(Entity, &Car, &mut Burning, &mut DynamicStack)>,
-    mut blasts: MessageWriter<Explosion>,
-    mut sfx: MessageWriter<Sfx>,
+    mut blasts: Blasts,
 ) {
     for (entity, car, mut burning, mut stack) in &mut cars {
         burning.0 -= dt(&time);
@@ -206,10 +259,8 @@ pub fn burn_down(
         let seed = rng.0.next_u64();
         map_frames(&mut stack, |sheet| burn(sheet, seed));
         commands.entity(entity).remove::<(Burning, TrafficDriver, PoliceDriver)>().insert(Wrecked);
-        let pos = car.state.pos;
-        blasts.write(Explosion { pos, radius: BLAST_RADIUS, car: entity });
-        sfx.write(Sfx { sound: Sound::Explosion, pos, loudness: 1.0 });
-        spawn_blast(&mut commands, &art, &mut rng.0, pos);
+        let blast = Explosion { pos: car.state.pos, radius: BLAST_RADIUS, car: Some(entity) };
+        blasts.set_off(&mut commands, &mut rng.0, blast, 0.0);
     }
 }
 
@@ -217,14 +268,9 @@ pub fn burn_down(
 pub fn blast_cars(mut blasts: MessageReader<Explosion>, mut cars: Query<(Entity, &mut Car), Without<Wrecked>>) {
     for blast in blasts.read() {
         for (entity, mut car) in &mut cars {
-            if entity == blast.car {
-                continue;
-            }
-            let away = car.state.pos - blast.pos;
-            let hit = blast_falloff(away.length(), blast.radius * 1.3);
-            if hit > 0.0 {
-                car.health = (car.health - 80.0 * hit).max(0.0);
-                car.state.vel += away.normalize_or_zero() * 160.0 * hit;
+            if let Some((damage, push)) = car_blast(entity, car.state.pos, blast) {
+                car.health = (car.health - damage).max(0.0);
+                car.state.vel += push;
             }
         }
     }
@@ -285,8 +331,8 @@ pub fn smoke_and_fire(
     }
 }
 
-fn spawn_blast(commands: &mut Commands, art: &DamageArt, rng: &mut Rng, pos: Vec2) {
-    let at = projection::to_screen(pos);
+fn spawn_blast(commands: &mut Commands, art: &DamageArt, rng: &mut Rng, pos: Vec2, lift: f32) {
+    let at = projection::to_screen(pos) + Vec2::Y * lift;
     commands.spawn((
         Sprite { image: art.glow.clone(), ..default() },
         Transform::from_translation(at.extend(z::LIGHT + 0.3)).with_scale(Vec3::splat(2.0)),
@@ -383,6 +429,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_blast_without_a_car_still_hurts_every_car_in_reach() {
+        let blast = Explosion { pos: Vec2::ZERO, radius: BLAST_RADIUS, car: None };
+        let near = Entity::from_raw_u32(7).unwrap();
+        let (damage, push) = car_blast(near, Vec2::new(10.0, 0.0), &blast).expect("in reach");
+        assert!(damage > 0.0 && push.x > 0.0 && push.y.abs() < 1e-4, "hurt and pushed away");
+        assert_eq!(car_blast(near, Vec2::new(200.0, 0.0), &blast), None, "out of reach");
+        // The car that blew up is not hurt by its own blast; others still are.
+        let own = Explosion { car: Some(near), ..blast };
+        assert_eq!(car_blast(near, Vec2::new(1.0, 0.0), &own), None);
+        assert!(car_blast(Entity::from_raw_u32(8).unwrap(), Vec2::new(10.0, 0.0), &own).is_some());
     }
 
     #[test]

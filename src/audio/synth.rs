@@ -168,6 +168,24 @@ pub fn explosion() -> Vec<f32> {
         .collect()
 }
 
+/// A rocket launch: a hard pop, then a hissing whoosh that rises and fades.
+pub fn launch() -> Vec<f32> {
+    let len = seconds(0.7);
+    let mut rng = Rng::new(11);
+    let mut low = 0.0f32;
+    (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let noise = rng.range_f32(-1.0, 1.0);
+            // The filter opens as the rocket speeds away: the hiss gets brighter.
+            low += (noise - low) * (0.08 + t * 0.6).min(0.6);
+            let pop = (TAU * 70.0 * t).sin() * (-t * 30.0).exp();
+            let hiss = low * 1.6 * (-t * 3.0).exp();
+            ((pop + hiss) * 1.6).tanh() * 0.75 * envelope(i, len, 12, seconds(0.12))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,7 +203,7 @@ mod tests {
 
     #[test]
     fn every_sound_stays_in_range_and_is_audible() {
-        for (name, s) in [("horn", horn()), ("siren", siren()), ("rain", rain()), ("rotor", rotor()), ("gunshot", gunshot()), ("crash", crash()), ("explosion", explosion())] {
+        for (name, s) in [("horn", horn()), ("siren", siren()), ("rain", rain()), ("rotor", rotor()), ("gunshot", gunshot()), ("crash", crash()), ("explosion", explosion()), ("launch", launch())] {
             assert!(!s.is_empty(), "{name}");
             assert!(s.iter().all(|x| x.abs() <= 1.0), "{name} clips");
             assert!(s.iter().any(|x| x.abs() > 0.1), "{name} is silent");
@@ -194,7 +212,7 @@ mod tests {
 
     #[test]
     fn one_shots_start_and_end_quietly() {
-        for s in [horn(), gunshot(), crash(), explosion()] {
+        for s in [horn(), gunshot(), crash(), explosion(), launch()] {
             assert!(s[0].abs() < 0.05 && s[s.len() - 1].abs() < 0.05);
         }
     }

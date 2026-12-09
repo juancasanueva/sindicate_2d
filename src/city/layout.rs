@@ -149,6 +149,13 @@ pub struct SignalSpot {
     pub vertical: bool,
 }
 
+/// A weapon cache on a sidewalk: a crate of rockets or of grenades.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CacheSpot {
+    pub pos: Vec2,
+    pub rockets: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParkingSpot {
     pub pos: Vec2,
@@ -162,6 +169,7 @@ pub struct CityLayout {
     pub props: Vec<PropSpot>,
     pub signals: Vec<SignalSpot>,
     pub parking: Vec<ParkingSpot>,
+    pub caches: Vec<CacheSpot>,
     /// Where stolen cars are dropped off (on the road, in front of the garage).
     pub garage_drop: Vec2,
     pub garage_rect: Rect,
@@ -245,8 +253,23 @@ impl CityLayout {
             Rect::new(-thick, size + edge, size + thick, size + edge + thick),
         ];
 
-        Self { buildings, lamps, props, signals, parking, garage_drop, garage_rect, player_start, bounds }
+        let caches = cache_spots();
+        Self { buildings, lamps, props, signals, parking, caches, garage_drop, garage_rect, player_start, bounds }
     }
+}
+
+/// Weapon caches spread over the city, mid-block on the sidewalk along a
+/// block's south side (in front of its buildings, so the camera sees them)
+/// where no lamp, palm or corner prop stands: one near the start, the rest
+/// far apart. Rockets and grenades alternate.
+pub fn cache_spots() -> Vec<CacheSpot> {
+    const BLOCKS: [(i32, i32); 7] = [(3, 3), (5, 5), (1, 1), (7, 7), (1, 6), (7, 1), (4, 6)];
+    let curb = ROAD_HALF + SIDEWALK / 2.0;
+    BLOCKS
+        .iter()
+        .enumerate()
+        .map(|(i, &(bx, by))| CacheSpot { pos: Vec2::new((bx as f32 + 0.5) * BLOCK, by as f32 * BLOCK + curb), rockets: i % 2 == 0 })
+        .collect()
 }
 
 /// Splits a lot into one, two or four buildings with alleys between them.
@@ -458,6 +481,32 @@ mod tests {
         for p in city.props.iter().map(|p| p.pos).chain(city.signals.iter().map(|s| s.pos)) {
             assert!(!on_road(p), "{p} is on a road");
             assert!(city.buildings.iter().all(|b| !b.rect.contains(p)), "{p} is inside a building");
+        }
+    }
+
+    #[test]
+    fn weapon_caches_sit_on_clear_sidewalks() {
+        let city = CityLayout::generate(42);
+        assert!(city.caches.len() >= 4);
+        assert!(city.caches.iter().any(|c| c.rockets) && city.caches.iter().any(|c| !c.rockets));
+        let walls = city.walls();
+        let near_props = city.props.iter().map(|p| p.pos).chain(city.lamps.iter().map(|l| l.pos)).chain(city.signals.iter().map(|s| s.pos));
+        let near_props: Vec<Vec2> = near_props.collect();
+        for cache in &city.caches {
+            let p = cache.pos;
+            assert!(!on_road(p), "{p} is on a road");
+            // The crate (about 8 x 6) and the reach around it stay out of every wall.
+            let footprint = Rect::from_center_half_size(p, Vec2::new(5.0, 4.0));
+            assert!(walls.iter().all(|w| w.intersect(footprint).is_empty()), "{p} touches a wall");
+            assert!(near_props.iter().all(|q| q.distance(p) > 8.0), "{p} is on top of street furniture");
+            assert!(city.parking.iter().all(|s| s.pos.distance(p) > 10.0), "{p} is under a parked car");
+            // In front of the buildings of its block: none stands south of it.
+            let block = (p / BLOCK).floor();
+            let own = city.buildings.iter().map(|b| b.rect).chain([city.garage_rect]).filter(|r| (r.center() / BLOCK).floor() == block);
+            assert!(own.into_iter().all(|r| p.y < r.min.y), "{p} is behind a building of its block");
+        }
+        for (i, a) in city.caches.iter().enumerate() {
+            assert!(city.caches[i + 1..].iter().all(|b| b.pos.distance(a.pos) > BLOCK), "caches are spread out");
         }
     }
 

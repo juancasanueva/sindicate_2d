@@ -153,7 +153,7 @@ fn spawn_hud(mut commands: Commands, minimap: Res<Minimap>) {
         job.spawn((label("", 12.0, DIM), HudText::Progress));
     });
     commands.spawn((
-        label("WASD move/drive   Shift jog   E enter/exit   LMB shoot   Q weapon   Space handbrake   Wheel zoom", 12.0, DIM),
+        label("WASD move/drive   Shift jog   E enter/exit   LMB shoot/throw   Q weapon   Space handbrake   Wheel zoom", 12.0, DIM),
         absolute(Some(18.0), None, None, Some(12.0)),
     ));
 
