@@ -15,6 +15,10 @@ Branch: feat/stacked-city-prototype · Delivery: ask-on-risk · Test runner: `ca
 - S11 (L18): "Car damage" — crashes dent and smoke cars, wrecks catch fire and explode, police ram and box the player in.
 - S12 (L18): "Weapons & gear" — several weapons switched with Q, ammo, body armour, guns dropped by downed police.
 - S13 (L18): "Story & dialogue" — an original contact gives jobs in dialogue boxes (Space to continue), a debt to pay off, jobs told as a short story. Boundary: original names, characters, setting and story; nothing taken from the reference's premise.
+- S14 (L23): "Mission variety" — "New kinds of jobs instead of only stealing cars: chase down a car and grab what it drops, a timed getaway, defend a spot against waves of attackers, a car that must stay above a speed, and a final job that combines them." Boundary: original contacts, story and job framing; mechanics only.
+- S15 (L23): "Top-heat escalation" — "At the highest heat levels police set up roadblocks and send a helicopter whose searchlight tracks you, so losing them gets harder."
+- S16 (L23): "Explosives & ragdolls" — "Rocket launcher and grenades, and people knocked down by blasts or cars tumble with simple physics instead of a fixed fallen pose."
+- S17 (L23): "City & systems" — "Several contacts at their own corners, districts with landmarks and water (cars sink), a full-screen map (M), radio stations (N), and typed cheat codes." Boundary: our own districts, landmarks, station names and cheat words; no CRT look.
 - S4 (assumption, from stacked-sprite skill): rotate→squash→lift per slice, nearest sampling, lift round(z*spacing), sort whole stacks by ground y, whole-pixel positions, outline once on the finished stack, static stacks baked once.
 
 ## Design
@@ -42,6 +46,12 @@ Branch: feat/stacked-city-prototype · Delivery: ask-on-risk · Test runner: `ca
 - [x] T13 S12 inline: weapon set with Q, ammo, armour, pickups from downed police. Commit: see L21.
 - [x] T14 S13 inline: contact, dialogue box with Space, debt, story-told jobs. Commit: see L22.
 
+- [x] T15 S15 worker (context backstop): roadblocks at 4+ stars, helicopter with a tracking searchlight at 5 stars that keeps heat from cooling. Commit ece0949.
+- [ ] T16 S16 inline: rocket launcher and grenades (projectiles, explosions not tied to a car), weapon caches; airborne tumbling bodies. Commit: pending.
+- [ ] T17 S14,S17 inline: contacts at their own corners (E to talk), new job kinds (chase + drop, timed getaway, defend waves, speed bomb, finale), job failure and retry. Commit: pending.
+- [ ] T18 S17 inline: districts, landmarks, harbour water where cars sink. Commit: pending.
+- [ ] T19 S17 inline: full-screen map (M), synthesized radio stations (N), typed cheat codes. Commit: pending.
+
 ## Log
 
 - L1 (2026-12-04): "I want to make a 2d game like this one: https://frostpunchgames.itch.io/rainy-corner using 2d stacked-sprites and in Rust with Bevy"
@@ -66,3 +76,5 @@ Branch: feat/stacked-city-prototype · Delivery: ask-on-risk · Test runner: `ca
 - L20: T12 verified: 95 tests (model frame front/right; a dent changes only the hit side and deeper hits reach further; a wreck is dark with dead lights; blast falloff; a moving player is rammed where they are heading; a stopped one is boxed in front, back and both sides, police stop on the spot; explosion sound in range and quiet at both ends). `SINDICATE_DEMO=wreck` frames: scuffed dents, engine smoke, a car burning, its blast setting off the smoking van next to it, a charcoal wreck. `SINDICATE_DEMO=boxin` frame: police cars at the front and back of the parked van, rammed on the way in. First pass looked wrong and was tuned: flames read as white sparkles, wreck was olive, dents were invisible dark specks.
 - L21: T13 verified: 101 tests (armour soaks two thirds until it runs out; shots use ammo until empty; Q cycles the weapons carried; pickups never pass a weapon's maximum; pellets fan within the spread and a shotgun spreads; officers always drop a gun, a vest about a third of the time). `SINDICATE_DEMO=gear` frame: a downed officer's gun and vest on the street, then the HUD shows the armour bar at half and `SHOTGUN 10` after a switch and a shot. Weapons: pistol (start, 36 rounds), SMG, shotgun (6 pellets). Armour lives in `Health`, so every damage source goes through it.
 - L22: T14 verified: 107 tests (payouts clear the debt before the wallet and the ending plays once; jobs run any car, clean car, torch, cop car, then repeat any car; an outro is followed by the next intro; Vera takes only the car the job asks for; clean cars pay half again; Space walks through the lines then closes). Offscreen frame: opening line in the dialogue box, job box "You owe Vera $5,000". `SINDICATE_DEMO=story` log: opening, any car paid $414, clean car $607, torch target burnt $900, debt $3,079 at the cop-car job. Story is original: Vera Kask's body shop, a sunk tow truck, $5,000.
+- L23 (2026-12-10): "make the game more like Rainy Corner https://frostpunchgames.itch.io/rainy-corner" → user picked all four: "Mission variety, Top-heat escalation, Explosives & ragdolls, City & systems". Branch feat/rainy-pass-3 from main 0c5cf14. Route: inline, one unit after another (shared story/jobs/combat/HUD files).
+- L24: T15 verified by the parent: 120 tests, clippy clean, `SINDICATE_DEMO=heli` log (roadblock two cruisers across the eastbound road ~370 ahead; helicopter called in 500 away; spot reaches the stopped van) and frame /tmp/t15_verify.png (helicopter with rotor, bluish searchlight pool on the van, roadblock cruisers flashing ahead). Heat cooling extracted unchanged into `Heat::tick(dt, seen)`, pinned by a test. Roadblocks 280-480 ahead (250 was on screen). RDD assess: medium, review not due. Slice boundary: ece0949 alone is ~580 authored lines (over the ~400 guide; one behavior).
