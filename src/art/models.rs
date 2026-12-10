@@ -2,6 +2,7 @@
 //! Every model faces +y (the last row), so the turn math in the rasterizer
 //! applies to all of them.
 
+use crate::city::layout::{District, LandmarkKind};
 use crate::stacking::sheet::{Voxel, VoxelModel};
 use crate::util::rng::Rng;
 
@@ -54,13 +55,29 @@ pub mod palette {
         Voxel::solid(70, 40, 80),
     ];
 
-    pub const WALLS: [Voxel; 5] = [
-        Voxel::solid(58, 62, 84),
-        Voxel::solid(84, 60, 62),
-        Voxel::solid(60, 76, 78),
-        Voxel::solid(92, 80, 66),
-        Voxel::solid(70, 70, 76),
+    /// Glasshill: dark glass and steel.
+    pub const GLASSHILL_WALLS: [Voxel; 4] =
+        [Voxel::solid(40, 52, 74), Voxel::solid(34, 58, 72), Voxel::solid(58, 62, 82), Voxel::solid(30, 40, 60)];
+    /// Kettle Row: brick.
+    pub const KETTLE_WALLS: [Voxel; 4] =
+        [Voxel::solid(116, 60, 50), Voxel::solid(98, 54, 46), Voxel::solid(128, 78, 58), Voxel::solid(90, 66, 54)];
+    /// Lantern Mile: painted shopfronts.
+    pub const LANTERN_WALLS: [Voxel; 4] =
+        [Voxel::solid(124, 96, 66), Voxel::solid(72, 100, 108), Voxel::solid(116, 72, 96), Voxel::solid(98, 104, 72)];
+    /// Cutwater: corrugated sheet.
+    pub const DOCKS_WALLS: [Voxel; 4] =
+        [Voxel::solid(80, 86, 92), Voxel::solid(102, 72, 54), Voxel::solid(62, 84, 78), Voxel::solid(72, 76, 100)];
+    pub const CONTAINERS: [Voxel; 7] = [
+        Voxel::solid(150, 58, 40),
+        Voxel::solid(38, 86, 130),
+        Voxel::solid(58, 116, 72),
+        Voxel::solid(176, 136, 46),
+        Voxel::solid(104, 106, 116),
+        Voxel::solid(132, 48, 78),
+        Voxel::solid(196, 196, 190),
     ];
+    /// Warning lights on landmarks while off (the blinking glow is drawn over them).
+    pub const BEACON_OFF: Voxel = Voxel::solid(110, 34, 36);
     pub const ROOF: Voxel = Voxel::solid(44, 48, 62);
     pub const ROOF_DETAIL: Voxel = Voxel::solid(88, 92, 104);
     pub const WINDOW_DARK: Voxel = Voxel::solid(24, 30, 48);
@@ -214,15 +231,32 @@ pub enum Pose {
     Down,
     /// Thrown through the air: on the back, arms flung up and legs kicked out.
     Flail,
+    /// Swimming: only head, shoulders and arms above the water.
+    Swim,
 }
 
+/// Stack frame of the swimming pose.
+pub const SWIM_FRAME: usize = 5;
+
 /// Frame order used by every person stack.
-pub const PERSON_POSES: [Pose; 5] = [Pose::Stand, Pose::StepLeft, Pose::StepRight, Pose::Down, Pose::Flail];
+pub const PERSON_POSES: [Pose; 6] = [Pose::Stand, Pose::StepLeft, Pose::StepRight, Pose::Down, Pose::Flail, Pose::Swim];
 
 pub fn person(look: Look, pose: Pose) -> VoxelModel {
     use palette::*;
     let mut m = VoxelModel::new(PERSON_W, PERSON_D, PERSON_H);
     let cy = PERSON_D as i32 / 2;
+    if pose == Pose::Swim {
+        // Head and shoulders out of the water, one arm reaching ahead, one back.
+        m.fill(2, 9, cy - 3, cy, 0, 1, look.shirt);
+        m.fill(4, 7, cy + 1, cy + 4, 0, 3, look.skin);
+        m.fill(4, 7, cy + 1, cy + 4, 4, 4, look.hair);
+        m.fill(4, 7, cy + 1, cy + 1, 1, 4, look.hair);
+        m.fill(0, 1, cy - 1, cy + 6, 0, 0, look.shirt);
+        m.fill(0, 1, cy + 7, cy + 8, 0, 1, look.skin);
+        m.fill(10, 11, cy - 7, cy - 2, 0, 0, look.shirt);
+        m.fill(10, 11, cy - 9, cy - 8, 0, 0, look.skin);
+        return m;
+    }
     if pose == Pose::Down {
         // Lying on the back along y, head at the front.
         m.fill(3, 8, cy - 12, cy - 3, 0, 2, look.pants);
@@ -533,66 +567,231 @@ fn helicopter_body(frame: usize) -> VoxelModel {
     m
 }
 
-/// A box building with lit windows on every wall, a roof parapet, rooftop
-/// clutter, and on the street side (+y) sometimes a neon strip.
-pub fn building(w: usize, d: usize, floors: usize, rng: &mut Rng) -> VoxelModel {
+/// A voxel's color scaled by `f` (keeps whether it glows).
+fn tone(v: Voxel, f: f32) -> Voxel {
+    let c = |i: usize| (v.color[i] as f32 * f).round().clamp(0.0, 255.0) as u8;
+    Voxel { color: [c(0), c(1), c(2), 255], emissive: v.emissive }
+}
+
+/// The wall colors a district builds with.
+pub fn district_walls(district: District) -> &'static [Voxel] {
+    use palette::*;
+    match district {
+        District::Glasshill => &GLASSHILL_WALLS,
+        District::KettleRow => &KETTLE_WALLS,
+        District::LanternMile => &LANTERN_WALLS,
+        District::Cutwater => &DOCKS_WALLS,
+    }
+}
+
+/// How a district's windows look: size, spacing and how many are lit.
+struct Windows {
+    width: i32,
+    step: i32,
+    /// First and last layer of a window inside its floor.
+    rows: (i32, i32),
+    lit: (f32, f32),
+    colors: &'static [Voxel],
+    dark: Voxel,
+}
+
+impl Windows {
+    fn of(district: District) -> Self {
+        const GLASS_LIT: [Voxel; 3] = [Voxel::glow(200, 225, 255), Voxel::glow(150, 210, 255), Voxel::glow(255, 214, 150)];
+        const SASH_LIT: [Voxel; 3] = [Voxel::glow(255, 184, 96), Voxel::glow(255, 160, 80), Voxel::glow(240, 200, 140)];
+        const SHOP_LIT: [Voxel; 3] = [Voxel::glow(255, 190, 90), Voxel::glow(255, 150, 190), Voxel::glow(150, 210, 255)];
+        const SHED_LIT: [Voxel; 2] = [Voxel::glow(255, 200, 120), Voxel::glow(200, 220, 255)];
+        match district {
+            // Curtain glass: wide panes, thin mullions, cold light.
+            District::Glasshill => Self {
+                width: 3,
+                step: 4,
+                rows: (1, 6),
+                lit: (0.3, 0.65),
+                colors: &GLASS_LIT,
+                dark: Voxel::solid(28, 42, 66),
+            },
+            // Narrow sash windows, warm lamps behind them.
+            District::KettleRow => Self {
+                width: 2,
+                step: 5,
+                rows: (2, 5),
+                lit: (0.2, 0.45),
+                colors: &SASH_LIT,
+                dark: Voxel::solid(34, 28, 36),
+            },
+            District::LanternMile => Self {
+                width: 3,
+                step: 5,
+                rows: (2, 5),
+                lit: (0.35, 0.6),
+                colors: &SHOP_LIT,
+                dark: palette::WINDOW_DARK,
+            },
+            // A few small high windows under the eaves.
+            District::Cutwater => Self {
+                width: 2,
+                step: 7,
+                rows: (3, 4),
+                lit: (0.1, 0.3),
+                colors: &SHED_LIT,
+                dark: Voxel::solid(26, 30, 40),
+            },
+        }
+    }
+}
+
+/// A building in its district's style: lit windows on every wall, a roof
+/// parapet and rooftop clutter. Glasshill towers get a light crown and roof
+/// masts, Kettle Row brick courses and a stone cornice, Lantern Mile glowing
+/// shopfronts under striped awnings, Cutwater corrugated sheet and roller
+/// doors. Neon signs on the walls the camera sees, as often as the district's
+/// neon density says.
+pub fn building(w: usize, d: usize, floors: usize, district: District, rng: &mut Rng) -> VoxelModel {
     use palette::*;
     const FLOOR: usize = 8;
-    let h = floors * FLOOR + 5;
+    let mast = district == District::Glasshill && floors >= 12;
+    let h = floors * FLOOR + 5 + if mast { 22 } else { 0 };
     let mut m = VoxelModel::new(w, d, h);
     let (wi, di) = (w as i32, d as i32);
-    let wall = *rng.pick(&WALLS);
-    let lit_share = rng.range_f32(0.15, 0.5);
-    let window_color = *rng.pick(&WINDOW_LIT);
+    let wall = *rng.pick(district_walls(district));
+    let style = Windows::of(district);
+    let lit_share = rng.range_f32(style.lit.0, style.lit.1);
+    let window_color = *rng.pick(style.colors);
     let top = (floors * FLOOR) as i32;
+    let neon = district.rules().neon;
 
     // Solid core: at squash 0.6 a slice shows a band almost two voxels deep,
     // so a thin shell would show holes once turned.
     m.fill(0, wi - 1, 0, di - 1, 0, top - 1, wall);
-    for floor in 0..floors {
+    // Paint on the outer faces only, so the core keeps the wall color.
+    let faces = |m: &mut VoxelModel, z0: i32, z1: i32, v: Voxel| {
+        m.fill(0, wi - 1, 0, 0, z0, z1, v);
+        m.fill(0, wi - 1, di - 1, di - 1, z0, z1, v);
+        m.fill(0, 0, 0, di - 1, z0, z1, v);
+        m.fill(wi - 1, wi - 1, 0, di - 1, z0, z1, v);
+    };
+    match district {
+        District::KettleRow => {
+            // Brick courses, a stone plinth and a stone cornice under the roof.
+            for z in (3..top).step_by(4) {
+                faces(&mut m, z, z, tone(wall, 0.82));
+            }
+            faces(&mut m, 0, 1, Voxel::solid(120, 112, 100));
+            faces(&mut m, top - 2, top - 1, Voxel::solid(158, 146, 124));
+        }
+        District::Cutwater => {
+            // Corrugated sheet: a darker ridge every other column.
+            let ridge = tone(wall, 0.8);
+            for x in (0..wi).step_by(2) {
+                m.fill(x, x, 0, 0, 0, top - 1, ridge);
+                m.fill(x, x, di - 1, di - 1, 0, top - 1, ridge);
+            }
+            for y in (0..di).step_by(2) {
+                m.fill(0, 0, y, y, 0, top - 1, ridge);
+                m.fill(wi - 1, wi - 1, y, y, 0, top - 1, ridge);
+            }
+        }
+        _ => {}
+    }
+
+    let first_window_floor = if district == District::Cutwater { floors.saturating_sub(1) } else { 0 };
+    for floor in first_window_floor..floors {
         let z0 = (floor * FLOOR) as i32;
-        let lit = |rng: &mut Rng| if rng.chance(lit_share) { window_color } else { WINDOW_DARK };
-        // Windows 3 wide, 4 tall, 2 px piers, painted 2 deep; one pane decision per window.
+        let (z_lo, z_hi) = (z0 + style.rows.0, z0 + style.rows.1);
+        let lit = |rng: &mut Rng| if rng.chance(lit_share) { window_color } else { style.dark };
+        // Painted 2 deep; one pane decision per window.
         let mut x = 2;
-        while x + 3 < wi - 1 {
+        while x + style.width < wi - 1 {
             let (south, north) = (lit(rng), lit(rng));
-            m.fill(x, x + 2, di - 2, di - 1, z0 + 2, z0 + 5, south);
-            m.fill(x, x + 2, 0, 1, z0 + 2, z0 + 5, north);
-            x += 5;
+            m.fill(x, x + style.width - 1, di - 2, di - 1, z_lo, z_hi, south);
+            m.fill(x, x + style.width - 1, 0, 1, z_lo, z_hi, north);
+            x += style.step;
         }
         let mut y = 2;
-        while y + 3 < di - 1 {
+        while y + style.width < di - 1 {
             let (west, east) = (lit(rng), lit(rng));
-            m.fill(0, 1, y, y + 2, z0 + 2, z0 + 5, west);
-            m.fill(wi - 2, wi - 1, y, y + 2, z0 + 2, z0 + 5, east);
-            y += 5;
+            m.fill(0, 1, y, y + style.width - 1, z_lo, z_hi, west);
+            m.fill(wi - 2, wi - 1, y, y + style.width - 1, z_lo, z_hi, east);
+            y += style.step;
         }
+    }
+
+    match district {
+        District::Glasshill => {
+            // A pale crown band round the top floor.
+            faces(&mut m, top - 2, top - 1, tone(wall, 1.5));
+        }
+        District::LanternMile => {
+            // Glowing shopfronts on the street walls (south and east), striped awnings over them.
+            let shop = [Voxel::glow(255, 196, 120), Voxel::glow(255, 140, 180), Voxel::glow(140, 220, 255), Voxel::glow(255, 220, 160)];
+            let awning = [*rng.pick(&[Voxel::solid(190, 56, 60), Voxel::solid(48, 130, 96), Voxel::solid(60, 84, 170)]), Voxel::solid(226, 218, 200)];
+            let mut a = 2;
+            while a + 6 < wi.max(di) {
+                let glow = *rng.pick(&shop);
+                if a + 6 < wi {
+                    m.fill(a, a + 5, di - 2, di - 1, 1, 5, glow);
+                }
+                if a + 6 < di {
+                    m.fill(wi - 2, wi - 1, a, a + 5, 1, 5, glow);
+                }
+                a += 8;
+            }
+            for a in 0..wi.max(di) {
+                let stripe = awning[(a / 3) as usize % 2];
+                m.fill(a, a, di - 1, di - 1, 6, 7, stripe);
+                m.fill(wi - 1, wi - 1, a, a, 6, 7, stripe);
+            }
+        }
+        District::Cutwater => {
+            // Roller doors on the street side, a lamp over each.
+            let mut x = 6;
+            while x + 16 < wi - 2 {
+                for z in 0..=13 {
+                    let slat = if z % 2 == 0 { Voxel::solid(70, 74, 80) } else { Voxel::solid(96, 100, 108) };
+                    m.fill(x, x + 15, di - 1, di - 1, z, z, slat);
+                }
+                m.fill(x + 7, x + 8, di - 1, di - 1, 15, 15, Voxel::glow(255, 196, 110));
+                x += 26;
+            }
+        }
+        District::KettleRow => {}
     }
 
     // Upright neon signs, only on the walls the camera sees: south (+y) and
-    // east (x = 0, since the model is turned half a circle to face south).
+    // east (x = w - 1: facing south, the model's +x runs east).
     if floors >= 3 {
-        if rng.chance(0.6) {
+        if rng.chance(0.8 * neon) {
             neon_sign(&mut m, rng, Wall::South, top);
         }
-        if rng.chance(0.45) {
+        if rng.chance(0.6 * neon) {
             neon_sign(&mut m, rng, Wall::East, top);
+        }
+        if district == District::LanternMile && rng.chance(0.5) {
+            neon_sign(&mut m, rng, Wall::South, top);
         }
     }
 
-    if rng.chance(0.55) {
-        let neon = *rng.pick(&NEON);
+    if rng.chance(0.7 * neon) {
+        let tube = *rng.pick(&NEON);
         let x0 = rng.range_i32(4, (wi / 3).max(4));
         let x1 = (wi - 1 - rng.range_i32(4, (wi / 3).max(4))).max(x0);
-        m.fill(x0, x1, di - 2, di - 1, 6, 7, neon);
+        let z = if district == District::LanternMile { 9 } else { 6 };
+        m.fill(x0, x1, di - 2, di - 1, z, z + 1, tube);
     }
 
-    m.fill(0, wi - 1, 0, di - 1, top, top, ROOF);
+    let roof = if district == District::Cutwater { Voxel::solid(70, 74, 82) } else { ROOF };
+    m.fill(0, wi - 1, 0, di - 1, top, top, roof);
     for z in top + 1..=top + 2 {
-        m.fill(0, wi - 1, 0, 0, z, z, wall);
-        m.fill(0, wi - 1, di - 1, di - 1, z, z, wall);
-        m.fill(0, 0, 0, di - 1, z, z, wall);
-        m.fill(wi - 1, wi - 1, 0, di - 1, z, z, wall);
+        faces(&mut m, z, z, wall);
+    }
+    if district == District::Cutwater {
+        // Skylight strips down the roof.
+        let mut y = 6;
+        while y + 3 < di - 4 {
+            m.fill(4, wi - 5, y, y + 2, top, top, Voxel::solid(64, 82, 112));
+            y += 12;
+        }
     }
     for _ in 0..rng.range_i32(1, 4) {
         let bw = rng.range_i32(6, 14);
@@ -601,6 +800,463 @@ pub fn building(w: usize, d: usize, floors: usize, rng: &mut Rng) -> VoxelModel 
         let y = rng.range_i32(4, (di - bd - 4).max(4));
         m.fill(x, x + bw - 1, y, y + bd - 1, top + 1, top + 4, ROOF_DETAIL);
     }
+    if mast {
+        // A roof mast with a red light on top.
+        let (cx, cy) = (wi / 2, di / 2);
+        m.fill(cx - 2, cx + 1, cy - 2, cy + 1, top + 1, top + 3, ROOF_DETAIL);
+        m.fill(cx - 1, cx, cy - 1, cy, top + 4, top + 20, POLE);
+        m.fill(cx - 1, cx, cy - 1, cy, top + 21, top + 21, Voxel::glow(255, 50, 60));
+    }
+    m
+}
+
+/// A row of shipping containers along x, stacked up to `stack` high.
+pub fn containers(w: usize, d: usize, stack: usize, rng: &mut Rng) -> VoxelModel {
+    const LENGTH: i32 = 56;
+    const GAP: i32 = 3;
+    const TALL: i32 = 24;
+    let mut m = VoxelModel::new(w, d, stack * TALL as usize + 1);
+    let (wi, di) = (w as i32, d as i32);
+    let mut x = 1;
+    while x + 20 <= wi {
+        let length = LENGTH.min(wi - 1 - x);
+        for level in 0..rng.range_i32(1, stack as i32) {
+            let paint = *rng.pick(&palette::CONTAINERS);
+            let z0 = level * TALL;
+            m.fill(x, x + length - 1, 1, di - 2, z0, z0 + TALL - 2, paint);
+            for rib in (x + 2..x + length - 1).step_by(3) {
+                m.fill(rib, rib, 1, di - 2, z0 + 1, z0 + TALL - 3, tone(paint, 0.78));
+            }
+            // Door end, and a lighter rim on top.
+            m.fill(x, x + 1, 1, di - 2, z0, z0 + TALL - 2, tone(paint, 0.62));
+            m.fill(x, x + length - 1, 1, di - 2, z0 + TALL - 2, z0 + TALL - 2, tone(paint, 1.12));
+        }
+        x += length + GAP;
+    }
+    m
+}
+
+/// Draws a straight member from `a` to `b` (voxel coordinates), `r` voxels thick.
+fn beam(m: &mut VoxelModel, a: [f32; 3], b: [f32; 3], r: i32, v: Voxel) {
+    let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+    let steps = (len * 2.0).ceil().max(1.0) as i32;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let p = |k: usize| (a[k] + (b[k] - a[k]) * t).round() as i32;
+        let (x, y, z) = (p(0), p(1), p(2));
+        m.fill(x, x + r - 1, y, y + r - 1, z, z + r - 1, v);
+    }
+}
+
+/// A landmark's model for a footprint of `w` x `d` voxels (its `art_rect`),
+/// and the voxels of its warning lights, which blink.
+pub fn landmark(kind: LandmarkKind, w: usize, d: usize, seed: u64) -> (VoxelModel, Vec<[i32; 3]>) {
+    let mut rng = Rng::new(seed);
+    match kind {
+        LandmarkKind::Crane => crane(w, d, &mut rng),
+        LandmarkKind::RadioMast => radio_mast(w, d),
+        LandmarkKind::MarketHall => (market_hall(w, d, &mut rng), Vec::new()),
+        LandmarkKind::WaterTower => (water_tower(w, d, &mut rng), Vec::new()),
+    }
+}
+
+/// Voxel rows of a crane's portal base, at the north end (low y) of its model;
+/// the rest is the jib reaching south over the water.
+pub const CRANE_BASE: i32 = 60;
+
+/// A harbour crane: a portal on four legs over the quay, a machinery house
+/// with its cab, an A-frame, and a lattice jib rising out south over the water
+/// with a hook hanging from its tip. Warning lights on the A-frame and the tip.
+fn crane(w: usize, d: usize, rng: &mut Rng) -> (VoxelModel, Vec<[i32; 3]>) {
+    let (wi, di, b) = (w as i32, d as i32, CRANE_BASE);
+    let paint = *rng.pick(&[Voxel::solid(200, 96, 36), Voxel::solid(56, 118, 150), Voxel::solid(196, 160, 40)]);
+    let dark = tone(paint, 0.6);
+    let white = Voxel::solid(222, 222, 220);
+    let steel = Voxel::solid(58, 62, 72);
+    let pivot_z = 70.0;
+    let tip = [wi as f32 / 2.0 - 1.0, di as f32 - 3.0, pivot_z + (di - b) as f32 * 0.42];
+    let h = tip[2] as usize + 10;
+    let mut m = VoxelModel::new(w, d, h);
+    let cx = wi as f32 / 2.0 - 1.0;
+
+    // Portal: legs on bogies at the four corners, girders on top, cross braces.
+    for (x, y) in [(3, 3), (wi - 9, 3), (3, b - 9), (wi - 9, b - 9)] {
+        m.fill(x - 1, x + 6, y - 2, y + 7, 0, 3, steel);
+        m.fill(x, x + 5, y, y + 5, 4, 44, paint);
+    }
+    m.fill(3, wi - 4, 3, 8, 40, 46, paint);
+    m.fill(3, wi - 4, b - 9, b - 4, 40, 46, paint);
+    m.fill(3, 8, 3, b - 4, 40, 46, paint);
+    m.fill(wi - 9, wi - 4, 3, b - 4, 40, 46, paint);
+    let (x0, x1, y0, y1) = (8.0, wi as f32 - 10.0, 8.0, b as f32 - 10.0);
+    for (a, c) in [([x0, y1 + 4.0, 6.0], [x1, y1 + 4.0, 39.0]), ([x1, y1 + 4.0, 6.0], [x0, y1 + 4.0, 39.0])] {
+        beam(&mut m, a, c, 2, dark);
+    }
+    let east = wi as f32 - 5.0;
+    for (a, c) in [([east, y0, 6.0], [east, y1, 39.0]), ([east, y1, 6.0], [east, y0, 39.0])] {
+        beam(&mut m, a, c, 2, dark);
+    }
+
+    // Machinery house with a white band, lit windows, a counterweight behind.
+    m.fill(12, wi - 13, 4, b - 6, 47, 70, paint);
+    m.fill(12, wi - 13, 4, b - 6, 60, 61, white);
+    m.fill(12, wi - 13, 4, b - 6, 71, 71, tone(paint, 1.2));
+    let mut x = 15;
+    while x + 3 < wi - 13 {
+        m.fill(x, x + 2, b - 6, b - 6, 64, 66, Voxel::glow(255, 210, 140));
+        x += 7;
+    }
+    m.fill(16, wi - 17, 0, 6, 50, 66, Voxel::solid(110, 110, 108));
+    // The cab sticks out over the water side, glazed and lit.
+    m.fill(cx as i32 - 9, cx as i32 + 9, b - 6, b + 4, 52, 64, paint);
+    m.fill(cx as i32 - 7, cx as i32 + 7, b + 4, b + 4, 56, 63, Voxel::glow(255, 214, 150));
+    m.fill(cx as i32 - 9, cx as i32 - 9, b - 4, b + 3, 56, 63, palette::GLASS);
+    m.fill(cx as i32 + 9, cx as i32 + 9, b - 4, b + 3, 56, 63, Voxel::glow(255, 214, 150));
+
+    // A-frame over the house.
+    let apex = [cx, 26.0, 122.0];
+    for foot in [[16.0, b as f32 - 12.0, 71.0], [wi as f32 - 18.0, b as f32 - 12.0, 71.0], [16.0, 6.0, 71.0], [wi as f32 - 18.0, 6.0, 71.0]] {
+        beam(&mut m, foot, apex, 3, paint);
+    }
+
+    // The jib: two bottom chords and a top chord, laced, white bands at the tip.
+    let start = b as f32 - 4.0;
+    let along = |t: f32, dx: f32, dz: f32| [cx + dx, start + (tip[1] - start) * t, pivot_z + (tip[2] - pivot_z) * t + dz];
+    const PIECES: i32 = 24;
+    for k in 0..PIECES {
+        let (t0, t1) = (k as f32 / PIECES as f32, (k + 1) as f32 / PIECES as f32);
+        let color = if k >= PIECES - 6 && k % 2 == 0 { white } else { paint };
+        beam(&mut m, along(t0, -4.0, 0.0), along(t1, -4.0, 0.0), 2, color);
+        beam(&mut m, along(t0, 3.0, 0.0), along(t1, 3.0, 0.0), 2, color);
+        beam(&mut m, along(t0, -0.5, 6.0), along(t1, -0.5, 6.0), 2, color);
+        let side = if k % 2 == 0 { -4.0 } else { 3.0 };
+        beam(&mut m, along(t0, side, 0.0), along(t1, -0.5, 6.0), 1, dark);
+    }
+    // Luffing ropes from the apex to the jib, the hoist rope and hook from the tip.
+    beam(&mut m, apex, along(0.62, -2.0, 7.0), 1, steel);
+    beam(&mut m, [apex[0] + 1.0, apex[1], apex[2]], along(0.62, 1.0, 7.0), 1, steel);
+    beam(&mut m, [tip[0], tip[1] - 1.0, tip[2] - 1.0], [tip[0], tip[1] - 1.0, 34.0], 1, steel);
+    m.fill(tip[0] as i32 - 2, tip[0] as i32 + 2, di - 6, di - 2, 27, 33, Voxel::solid(226, 182, 40));
+
+    let lights = vec![[apex[0] as i32, apex[1] as i32, apex[2] as i32 + 3], [tip[0] as i32, tip[1] as i32, tip[2] as i32 + 8]];
+    for &[x, y, z] in &lights {
+        m.fill(x - 1, x, y - 1, y, z - 1, z, palette::BEACON_OFF);
+    }
+    (m, lights)
+}
+
+/// The pirate radio mast: a banded red and white lattice tower held by guy
+/// wires, platforms with dishes, a whip antenna, an equipment hut at its foot,
+/// and aircraft warning lights up its length.
+fn radio_mast(w: usize, d: usize) -> (VoxelModel, Vec<[i32; 3]>) {
+    const TALL: i32 = 228;
+    let (wi, di) = (w as i32, d as i32);
+    let (cx, cy) = (wi / 2, di / 2);
+    let red = Voxel::solid(178, 44, 44);
+    let white = Voxel::solid(214, 214, 218);
+    let steel = Voxel::solid(70, 74, 84);
+    let wire = Voxel::solid(96, 100, 112);
+    let mut m = VoxelModel::new(w, d, TALL as usize + 18);
+    let half = |z: i32| (6.0 - 3.0 * z as f32 / TALL as f32).round() as i32;
+    let band = |z: i32| if (z / 24) % 2 == 0 { red } else { white };
+
+    for z in 0..TALL {
+        let r = half(z);
+        for (sx, sy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            let (x, y) = (cx + sx * r, cy + sy * r);
+            m.fill(x - 1, x, y - 1, y, z, z, band(z));
+        }
+        // A ring every 12 layers, zigzag lacing between.
+        if z % 12 == 0 {
+            let r = r as f32;
+            let corners = [[-r, -r], [r, -r], [r, r], [-r, r]];
+            for i in 0..4 {
+                let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                let at = |c: [f32; 2], dz: f32| [cx as f32 + c[0], cy as f32 + c[1], z as f32 + dz];
+                beam(&mut m, at(a, 0.0), at(b, 0.0), 1, band(z));
+                if z + 12 < TALL {
+                    beam(&mut m, at(a, 0.0), at(b, 12.0), 1, band(z));
+                }
+            }
+        }
+    }
+    // Platforms with dishes facing south and east.
+    for z in [96, 168] {
+        let r = half(z) + 4;
+        m.fill(cx - r, cx + r, cy - r, cy + r, z, z + 1, steel);
+        for (dx, dz) in (-4..=4).flat_map(|dx| (-4..=4).map(move |dz| (dx, dz))).filter(|(dx, dz)| dx * dx + dz * dz <= 16) {
+            m.set(cx + dx, cy + r + 1, z + 6 + dz, Some(white));
+            m.set(cx + r + 1, cy + dx, z + 6 + dz, Some(white));
+        }
+    }
+    m.fill(cx, cx, cy, cy, TALL, TALL + 14, steel);
+    // Guy wires from three heights to concrete anchors near the corners.
+    let anchors = [[6, 6], [wi - 7, 6], [6, di - 7], [wi - 7, di - 7]];
+    for [ax, ay] in anchors {
+        m.fill(ax - 2, ax + 2, ay - 2, ay + 2, 0, 2, Voxel::solid(120, 118, 112));
+        for z in [80, 150, 210] {
+            let r = half(z) as f32;
+            let to = [cx as f32 + r * (ax - cx).signum() as f32, cy as f32 + r * (ay - cy).signum() as f32, z as f32];
+            beam(&mut m, [ax as f32, ay as f32, 3.0], to, 1, wire);
+        }
+    }
+    // Equipment hut at the foot, door lamp lit.
+    m.fill(cx + 9, cx + 26, cy + 9, cy + 22, 0, 12, Voxel::solid(74, 78, 88));
+    m.fill(cx + 9, cx + 26, cy + 9, cy + 22, 13, 13, Voxel::solid(56, 60, 70));
+    m.fill(cx + 15, cx + 19, cy + 22, cy + 22, 0, 8, Voxel::solid(40, 42, 50));
+    m.fill(cx + 16, cx + 18, cy + 22, cy + 22, 10, 10, Voxel::glow(255, 196, 110));
+
+    let lights = vec![[cx, cy, 99], [cx, cy, 171], [cx, cy, TALL + 15]];
+    for &[x, y, z] in &lights {
+        m.fill(x - 1, x, y - 1, y, z - 1, z, palette::BEACON_OFF);
+    }
+    (m, lights)
+}
+
+/// The covered market hall: brick walls with tall arched windows, a big lit
+/// entrance on the street, three glazed gable roofs glowing from inside, a
+/// neon rose window and string lights along the eaves.
+fn market_hall(w: usize, d: usize, rng: &mut Rng) -> VoxelModel {
+    const WALL: i32 = 30;
+    let (wi, di) = (w as i32, d as i32);
+    let span = wi / 3;
+    let rise = |x: i32| {
+        let k = (x / span).min(2);
+        let mid = k * span + span / 2;
+        ((span / 2 - (x - mid).abs()) as f32 * 0.45) as i32
+    };
+    let h = WALL as usize + (span as f32 * 0.25) as usize + 4;
+    let mut m = VoxelModel::new(w, d, h);
+    let brick = Voxel::solid(150, 104, 68);
+    let stone = Voxel::solid(176, 160, 132);
+    let lamp = Voxel::glow(255, 198, 116);
+    m.fill(0, wi - 1, 0, di - 1, 0, WALL - 1, brick);
+    for (z0, z1) in [(0, 2), (WALL - 2, WALL - 1)] {
+        m.fill(0, wi - 1, 0, 0, z0, z1, stone);
+        m.fill(0, wi - 1, di - 1, di - 1, z0, z1, stone);
+        m.fill(0, 0, 0, di - 1, z0, z1, stone);
+        m.fill(wi - 1, wi - 1, 0, di - 1, z0, z1, stone);
+    }
+    // Arched windows round all four walls (the entrance bay left clear).
+    let window = |m: &mut VoxelModel, rng: &mut Rng, along: i32, on_x: bool, face: i32| {
+        let color = if rng.chance(0.75) { lamp } else { Voxel::solid(40, 34, 40) };
+        for z in 6..=25 {
+            let inset = match z {
+                24 => 1,
+                25 => 2,
+                _ => 0,
+            };
+            for a in along + inset..=along + 7 - inset {
+                if on_x {
+                    m.fill(a, a, face - 1, face, z, z, color);
+                } else {
+                    m.fill(face, face + 1, a, a, z, z, color);
+                }
+            }
+        }
+    };
+    let mut a = 8;
+    while a + 8 < wi - 4 {
+        let entrance = (a + 8 > wi / 2 - 20) && (a < wi / 2 + 20);
+        if !entrance {
+            window(&mut m, rng, a, true, di - 1);
+        }
+        window(&mut m, rng, a, true, 1);
+        a += 16;
+    }
+    let mut a = 8;
+    while a + 8 < di - 4 {
+        window(&mut m, rng, a, false, 0);
+        window(&mut m, rng, a, false, wi - 2);
+        a += 16;
+    }
+    // The entrance: a wide lit doorway with dark door frames, a neon tube over it.
+    m.fill(wi / 2 - 16, wi / 2 + 15, di - 2, di - 1, 0, 24, Voxel::glow(255, 214, 150));
+    for x in [wi / 2 - 16, wi / 2 - 6, wi / 2 + 5, wi / 2 + 15] {
+        m.fill(x, x, di - 1, di - 1, 0, 24, Voxel::solid(50, 40, 36));
+    }
+    m.fill(wi / 2 - 22, wi / 2 + 21, di - 1, di - 1, 26, 27, Voxel::glow(255, 80, 170));
+
+    // Three gable roofs running north-south; the east-facing slopes glazed and glowing.
+    let roof = Voxel::solid(62, 76, 84);
+    for x in 0..wi {
+        let top = WALL + rise(x);
+        m.fill(x, x, 0, di - 1, WALL, top, roof);
+        let k = (x / span).min(2);
+        let east_slope = x > k * span + span / 2 + 3 && x < k * span + span - 4;
+        if east_slope {
+            for y in 2..di - 2 {
+                if y % 12 != 0 {
+                    m.set(x, y, top, Some(Voxel::glow(255, 206, 130)));
+                }
+            }
+        }
+        // Gable ends in brick on the street side, string lights along the eaves.
+        m.fill(x, x, di - 1, di - 1, WALL, top, brick);
+        if x % 3 == 0 {
+            let bulb = [Voxel::glow(255, 90, 90), Voxel::glow(255, 220, 120), Voxel::glow(110, 220, 255)][(x / 3) as usize % 3];
+            m.set(x, di - 1, WALL, Some(bulb));
+        }
+    }
+    for y in (0..di).step_by(3) {
+        let bulb = [Voxel::glow(255, 90, 90), Voxel::glow(255, 220, 120), Voxel::glow(110, 220, 255)][(y / 3) as usize % 3];
+        m.set(wi - 1, y, WALL, Some(bulb));
+    }
+    // A neon rose window in the middle gable.
+    let (rx, rz) = (wi / 2, WALL + 7);
+    for x in rx - 6..=rx + 6 {
+        for z in rz - 6..=rz + 6 {
+            let r = (((x - rx).pow(2) + (z - rz).pow(2)) as f32).sqrt();
+            if (4.5..=6.0).contains(&r) {
+                m.set(x, di - 1, z, Some(Voxel::glow(255, 120, 200)));
+            } else if r < 4.5 {
+                m.set(x, di - 1, z, Some(Voxel::glow(255, 210, 130)));
+            }
+        }
+    }
+    m
+}
+
+/// A Kettle Row corner tenement with a wooden water tower on its roof: a tank
+/// on braced legs with iron hoops, a cone roof, a catwalk and a lit band.
+fn water_tower(w: usize, d: usize, rng: &mut Rng) -> VoxelModel {
+    const FLOORS: usize = 4;
+    let base = building(w, d, FLOORS, District::KettleRow, rng);
+    let roof = (FLOORS * 8) as i32;
+    let mut m = VoxelModel::new(w, d, base.h + 82);
+    for z in 0..base.h {
+        for y in 0..d {
+            for x in 0..w {
+                if let Some(v) = base.get(x, y, z) {
+                    m.set(x as i32, y as i32, z as i32, Some(v));
+                }
+            }
+        }
+    }
+    let (cx, cy) = (w as i32 / 2, d as i32 / 2 - 4);
+    let iron = Voxel::solid(52, 50, 56);
+    let wood = Voxel::solid(120, 84, 54);
+    let (legs_top, tank0, tank1) = (roof + 36, roof + 38, roof + 64);
+    for (sx, sy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+        let (x, y) = (cx + sx * 13, cy + sy * 13);
+        m.fill(x - 1, x + 1, y - 1, y + 1, roof + 1, legs_top, iron);
+    }
+    for (a, b) in [((-13, 13), (13, 13)), ((13, -13), (13, 13))] {
+        let p = |c: (i32, i32), z: i32| [(cx + c.0) as f32, (cy + c.1) as f32, z as f32];
+        beam(&mut m, p(a, roof + 3), p(b, legs_top - 2), 1, iron);
+        beam(&mut m, p(b, roof + 3), p(a, legs_top - 2), 1, iron);
+    }
+    let disc = |m: &mut VoxelModel, r: f32, z: i32, v: Voxel| {
+        let ri = r.ceil() as i32;
+        for y in cy - ri..=cy + ri {
+            for x in cx - ri..=cx + ri {
+                if (((x - cx).pow(2) + (y - cy).pow(2)) as f32).sqrt() <= r {
+                    m.set(x, y, z, Some(v));
+                }
+            }
+        }
+    };
+    disc(&mut m, 20.0, legs_top + 1, iron);
+    for z in tank0..=tank1 {
+        let v = if (z - tank0) % 7 == 0 {
+            iron
+        } else if z == tank0 + 17 {
+            Voxel::glow(255, 176, 80)
+        } else {
+            wood
+        };
+        disc(&mut m, 17.0, z, v);
+    }
+    for z in tank1 + 1..tank1 + 14 {
+        disc(&mut m, 18.0 - (z - tank1) as f32 * 1.4, z, Voxel::solid(70, 58, 52));
+    }
+    m.fill(cx, cx, cy, cy, tank1 + 14, tank1 + 16, iron);
+    m
+}
+
+/// A barge moored in the Cut, bow at +y: a dark hull with a red waterline,
+/// containers on deck, a lit wheelhouse at the stern and a mast light.
+pub fn barge(rng: &mut Rng) -> VoxelModel {
+    const W: i32 = 40;
+    const D: i32 = 150;
+    let mut m = VoxelModel::new(W as usize, D as usize, 38);
+    for y in 0..D {
+        let bow = (y - (D - 22)).max(0);
+        let (x0, x1) = (bow / 2, W - 1 - bow / 2);
+        m.fill(x0, x1, y, y, 0, 8, Voxel::solid(36, 40, 50));
+        m.fill(x0, x1, y, y, 1, 2, Voxel::solid(140, 40, 40));
+        m.fill(x0, x1, y, y, 9, 9, Voxel::solid(64, 60, 58));
+    }
+    let mut y = 20;
+    while y + 26 < D - 24 {
+        for (x0, x1) in [(3, 18), (21, 36)] {
+            for level in 0..rng.range_i32(1, 2) {
+                let paint = *rng.pick(&palette::CONTAINERS);
+                let z0 = 10 + level * 12;
+                m.fill(x0, x1, y, y + 25, z0, z0 + 10, paint);
+                m.fill(x0, x1, y, y, z0, z0 + 10, tone(paint, 0.6));
+            }
+        }
+        y += 28;
+    }
+    m.fill(8, 31, 2, 15, 10, 26, Voxel::solid(186, 186, 182));
+    m.fill(10, 29, 15, 15, 20, 23, Voxel::glow(255, 210, 140));
+    m.fill(8, 8, 4, 13, 20, 23, Voxel::glow(255, 210, 140));
+    m.fill(9, 30, 2, 15, 27, 27, Voxel::solid(60, 62, 70));
+    m.fill(19, 20, 6, 7, 28, 35, palette::POLE);
+    m.fill(19, 20, 6, 7, 36, 36, Voxel::glow(255, 250, 230));
+    m.fill(31, 31, 8, 9, 22, 23, Voxel::glow(70, 255, 120));
+    m
+}
+
+/// A street stall: a cart of goods under a striped awning with a lamp.
+pub fn stall(variant: usize) -> VoxelModel {
+    const AWNINGS: [(Voxel, Voxel); 3] = [
+        (Voxel::solid(196, 58, 60), Voxel::solid(230, 222, 204)),
+        (Voxel::solid(52, 140, 96), Voxel::solid(230, 222, 204)),
+        (Voxel::solid(58, 88, 170), Voxel::solid(236, 196, 70)),
+    ];
+    const GOODS: [Voxel; 4] = [Voxel::solid(220, 120, 40), Voxel::solid(200, 60, 60), Voxel::solid(120, 180, 70), Voxel::solid(230, 200, 90)];
+    let (a, b) = AWNINGS[variant % AWNINGS.len()];
+    let mut m = VoxelModel::new(14, 12, 18);
+    m.fill(1, 12, 2, 9, 0, 6, Voxel::solid(110, 80, 52));
+    m.fill(1, 12, 2, 9, 2, 2, Voxel::solid(80, 58, 40));
+    for x in (2..12).step_by(2) {
+        for y in (3..9).step_by(2) {
+            m.set(x, y, 7, Some(GOODS[((x + y) as usize + variant) % GOODS.len()]));
+        }
+    }
+    for (x, y) in [(1, 2), (12, 2), (1, 9), (12, 9)] {
+        m.fill(x, x, y, y, 7, 14, palette::POLE);
+    }
+    for x in 0..14 {
+        m.fill(x, x, 0, 11, 15, 16, if (x / 2) % 2 == 0 { a } else { b });
+    }
+    m.fill(6, 7, 5, 6, 13, 14, Voxel::glow(255, 204, 120));
+    m
+}
+
+/// An iron mooring bollard with a painted cap.
+pub fn bollard() -> VoxelModel {
+    let mut m = VoxelModel::new(6, 6, 8);
+    m.fill(1, 4, 1, 4, 0, 5, Voxel::solid(44, 46, 54));
+    m.fill(0, 5, 0, 5, 5, 6, Voxel::solid(52, 54, 62));
+    m.fill(1, 4, 1, 4, 7, 7, Voxel::solid(206, 172, 44));
+    m
+}
+
+/// Two wooden crates, one on top of the other, offset.
+pub fn crates() -> VoxelModel {
+    let wood = Voxel::solid(124, 96, 60);
+    let edge = Voxel::solid(84, 62, 40);
+    let mut m = VoxelModel::new(12, 12, 14);
+    m.fill(0, 7, 0, 7, 0, 6, wood);
+    m.fill(0, 7, 0, 7, 0, 0, edge);
+    m.fill(0, 7, 0, 7, 6, 6, edge);
+    m.fill(3, 11, 4, 11, 0, 5, wood);
+    m.fill(3, 11, 4, 11, 5, 5, edge);
+    m.fill(3, 9, 3, 9, 7, 13, wood);
+    m.fill(3, 9, 3, 9, 13, 13, edge);
     m
 }
 
@@ -628,7 +1284,7 @@ fn neon_sign(m: &mut VoxelModel, rng: &mut Rng, wall: Wall, top: i32) {
     let z1 = (z0 + rng.range_i32(12, 28)).min(top - 3);
     let mut put = |along: i32, z: i32, voxel: Voxel| match wall {
         Wall::South => m.set(along, m.d as i32 - 1, z, Some(voxel)),
-        Wall::East => m.set(0, along, z, Some(voxel)),
+        Wall::East => m.set(m.w as i32 - 1, along, z, Some(voxel)),
     };
     for z in z0..=z1 {
         // One glyph per three rows, a random stroke pattern across.
@@ -672,6 +1328,12 @@ mod tests {
         assert_eq!(PERSON_POSES[4], Pose::Flail);
         assert_ne!(poses[4], poses[3]);
         assert_ne!(poses[4], poses[0]);
+        // Swimming shows only what is above the water: nothing higher than a head.
+        assert_eq!(PERSON_POSES[SWIM_FRAME], Pose::Swim);
+        let swim = person(look, Pose::Swim);
+        let highest = (0..swim.h).filter(|&z| (0..swim.d).any(|y| (0..swim.w).any(|x| swim.get(x, y, z).is_some()))).max().unwrap();
+        assert!(highest <= 4, "swimmer stands {highest} voxels out of the water");
+        assert!(PERSON_POSES[..SWIM_FRAME].iter().all(|&p| person(look, p).to_slice_sheet() != poses[SWIM_FRAME]));
     }
 
     #[test]
@@ -686,12 +1348,12 @@ mod tests {
     fn neon_signs_hang_only_on_walls_the_camera_sees() {
         let mut signs = 0;
         for seed in 0..30 {
-            let b = building(60, 50, 6, &mut Rng::new(seed));
+            let b = building(60, 50, 6, District::ALL[seed as usize % 4], &mut Rng::new(seed));
             for z in 9..b.h {
                 for y in 0..b.d {
                     for x in 0..b.w {
                         if b.get(x, y, z) == Some(palette::SIGN_BACK) {
-                            assert!(y == b.d - 1 || x == 0, "sign at {x},{y},{z}");
+                            assert!(y == b.d - 1 || x == b.w - 1, "sign at {x},{y},{z}");
                             signs += 1;
                         }
                     }
@@ -727,7 +1389,94 @@ mod tests {
 
     #[test]
     fn building_height_follows_floors() {
-        let building = building(80, 72, 5, &mut Rng::new(3));
+        let building = building(80, 72, 5, District::KettleRow, &mut Rng::new(3));
         assert_eq!((building.w, building.d, building.h), (80, 72, 45));
+        // Tall Glasshill towers carry a roof mast above that.
+        let tower = building_fn(40, 40, 14, District::Glasshill, 1);
+        assert!(tower.h > 14 * 8 + 5);
+    }
+
+    fn building_fn(w: usize, d: usize, floors: usize, district: District, seed: u64) -> VoxelModel {
+        building(w, d, floors, district, &mut Rng::new(seed))
+    }
+
+    #[test]
+    fn each_district_builds_with_its_own_wall_colors() {
+        for (i, a) in District::ALL.iter().enumerate() {
+            for b in &District::ALL[i + 1..] {
+                assert!(district_walls(*a).iter().all(|c| !district_walls(*b).contains(c)), "{a:?} and {b:?} share a color");
+            }
+        }
+        for district in District::ALL {
+            for seed in 0..12 {
+                let m = building_fn(60, 50, 4, district, seed);
+                // The core (never painted over) is the wall color.
+                let core = m.get(m.w / 2, m.d / 2, 2).unwrap();
+                assert!(district_walls(district).contains(&core), "{district:?} seed {seed}: {core:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn neon_follows_each_districts_density() {
+        let glow = |district: District| -> usize {
+            (0..20)
+                .map(|seed| {
+                    let m = building_fn(60, 50, 6, district, seed);
+                    (0..m.h).flat_map(|z| (0..m.w).map(move |x| (x, z))).filter(|&(x, z)| m.get(x, m.d - 1, z) == Some(palette::SIGN_BACK)).count()
+                })
+                .sum()
+        };
+        let (market, docks) = (glow(District::LanternMile), glow(District::Cutwater));
+        assert!(market > 3 * docks.max(1), "Lantern Mile {market} vs Cutwater {docks}");
+        assert!(glow(District::Glasshill) > glow(District::KettleRow));
+    }
+
+    #[test]
+    fn containers_stack_in_rows_up_to_their_height() {
+        let m = containers(200, 24, 3, &mut Rng::new(5));
+        assert_eq!(m.h, 3 * 24 + 1);
+        let filled = |z: usize| (0..m.w).any(|x| m.get(x, m.d / 2, z).is_some());
+        assert!(filled(0));
+        assert!((0..30).any(|seed| {
+            let tall = containers(200, 24, 3, &mut Rng::new(seed));
+            (0..tall.w).any(|x| tall.get(x, 12, 2 * 24 + 4).is_some())
+        }));
+    }
+
+    #[test]
+    fn landmarks_light_their_beacons_and_cranes_touch_ground_only_on_the_quay() {
+        use crate::city::layout::{CRANE_REACH, LandmarkKind};
+        let size = |world: f32| (world * crate::projection::PPU) as usize;
+        for (kind, w, d) in [
+            (LandmarkKind::Crane, size(40.0), size(30.0 + CRANE_REACH)),
+            (LandmarkKind::RadioMast, size(52.0), size(56.0)),
+            (LandmarkKind::MarketHall, size(100.0), size(100.0)),
+            (LandmarkKind::WaterTower, size(56.0), size(56.0)),
+        ] {
+            let (m, lights) = landmark(kind, w, d, 3);
+            assert_eq!((m.w, m.d), (w, d), "{kind:?}");
+            for [x, y, z] in &lights {
+                assert_eq!(m.get(*x as usize, *y as usize, *z as usize), Some(palette::BEACON_OFF), "{kind:?} light at {x},{y},{z}");
+            }
+            let ground: Vec<usize> = (0..m.d).filter(|&y| (0..m.w).any(|x| m.get(x, y, 0).is_some())).collect();
+            assert!(!ground.is_empty(), "{kind:?} floats");
+            if kind == LandmarkKind::Crane {
+                assert_eq!(lights.len(), 2);
+                // Its feet stay on the quay footprint (the north rows); its jib reaches the far end, high up.
+                assert!(ground.iter().all(|&y| (y as i32) < CRANE_BASE), "crane foot over the water");
+                assert!((100..m.h).any(|z| (0..m.w).any(|x| m.get(x, m.d - 3, z).is_some())), "jib does not reach out");
+            }
+        }
+        assert!(landmark(LandmarkKind::RadioMast, 104, 112, 1).0.h > 200, "the mast stands over the city");
+    }
+
+    #[test]
+    fn street_props_are_small_and_stand_on_the_ground() {
+        for m in [stall(0), stall(1), bollard(), crates(), barge(&mut Rng::new(2))] {
+            assert!((0..m.d).any(|y| (0..m.w).any(|x| m.get(x, y, 0).is_some())));
+            assert!(m.w <= 40 && m.h <= 40);
+        }
+        assert_ne!(stall(0).to_slice_sheet(), stall(1).to_slice_sheet(), "stalls vary");
     }
 }

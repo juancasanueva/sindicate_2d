@@ -37,6 +37,21 @@ A job fails on its own condition (the clock runs out, the bomb goes off, the cou
 
 The streets are alive: traffic stops at signals, queues, and honks when you block it; pedestrians walk the sidewalks and run from carjackings, crashes and gunfire. The HUD shows cash, health and heat (top left), the current job (bottom left), and a minimap turned like the camera with a GPS route and distance (bottom right). All sounds (horn, siren, helicopter rotor, rain, gunshots, crashes, explosions, rocket launches) are synthesized at startup.
 
+## The city
+
+Four districts, each building its own way (`src/city/layout.rs` holds the map and the rules):
+
+| District | Where | Character |
+| --- | --- | --- |
+| Glasshill | Downtown, north of the middle | Glass towers of 8 to 18 floors, cold light, roof masts, plenty of neon, palms |
+| Kettle Row | The west side | Low brick tenements (3 to 7 floors), stone cornices, warm windows, few signs; Marta's laundromat |
+| Lantern Mile | Along the middle road and up the east side | Glowing shopfronts under striped awnings, the densest neon, street stalls; Vera's shop |
+| Cutwater Docks | The two rows along the water | Corrugated warehouses with roller doors, container yards, crates; Teo's radio station |
+
+Stepping off the road into another district shows its name top right for a few seconds. Landmarks: three harbour cranes on the quay with their jibs out over the water, the red and white pirate radio mast behind Teo's station (guy wires, dishes, blinking aircraft lights), the covered market hall with glowing glass roofs, and a wooden water tower on a Kettle Row roof. They are solid like buildings.
+
+The south edge of the city is the Cut, the harbour canal: a concrete quay with crane rails, bollards and lamps, then dark water with rain rings, glints and the lamps and cranes mirrored in it, and two moored barges. There is no wall along the quay. Drive off it and the car sinks: it slows hard, bobs, darkens and shrinks under the surface with bubbles, and is gone in under three seconds. You are thrown out and swim to the nearest point of the quay, where you climb out. On foot the water's edge is a wall; traffic, police and pedestrians never go into the water.
+
 ## How the sprite stacking works
 
 All art is procedural: voxel models (`src/art/models.rs`) are cut into **slice sheets**, one top-down layer per pixel of height (`src/stacking/sheet.rs`).
@@ -55,22 +70,22 @@ The camera is turned 45 degrees, so streets run diagonally. A world point is rot
 | --- | --- |
 | `src/stacking/` | Slice sheets, rasterizer, Bevy glue (`WorldPos`, `Heading`, `DynamicStack`) |
 | `src/art/` | Procedural voxel models and textures (ground, light pools, beams) |
-| `src/city/` | Seeded road grid, blocks, lamps, props, signals and their cycle, parking (`layout.rs` is pure data) |
-| `src/vehicle/` | Arcade physics (`physics.rs`), traffic, stop lines and police driving (`ai.rs`), car systems |
+| `src/city/` | Seeded road grid, districts and their building rules, landmarks, the quay and the Cut, lamps, props, signals and their cycle, parking (`layout.rs` is pure data); spawning, blinking warning lights, the district banner |
+| `src/vehicle/` | Arcade physics (`physics.rs`), traffic, stop lines and police driving (`ai.rs`), car systems, cars sinking in the Cut (`water.rs`) |
 | `src/street.rs` | Pedestrians on sidewalk loops, panic |
 | `src/combat/` | Hitscan (`ray.rs`), shooting, knockdowns and thrown bodies, health, officers on foot (`police.rs`), weapons, pickups and caches (`weapons.rs`), rockets and grenades (`explosives.rs`) |
 | `src/audio/` | Sound synthesis to WAV (`synth.rs`) and playback |
-| `src/player.rs`, `src/crime.rs`, `src/jobs.rs` | On foot (E: enter a car or talk), heat, police and roadblocks, car deliveries to Vera and the GPS waypoint |
+| `src/player.rs`, `src/crime.rs`, `src/jobs.rs` | On foot (E: enter a car or talk), swimming back to the quay, heat, police and roadblocks, car deliveries to Vera and the GPS waypoint |
 | `src/story.rs` | Contacts, their job chains and lines, the debt, the dialogue box |
 | `src/missions/` | Jobs with their own rules: contacts at their corners (`contacts.rs`), `chase.rs`, `getaway.rs`, `defend.rs`, `bomb.rs`; each a tested state machine plus its systems. `mod.rs` holds the stage under way, the finale's stages, payment, failure and cleanup |
 | `src/heli.rs` | The five-star helicopter, its shadow and its searchlight |
-| `src/weather.rs`, `src/camera.rs`, `src/hud/` | Rain, follow camera with bloom and grading, HUD and minimap |
+| `src/weather.rs`, `src/camera.rs`, `src/hud/` | Rain and glints on the water, follow camera with bloom and grading, HUD and minimap |
 | `src/debug.rs` | Scripted checks (below) |
 
 ## Checks
 
 ```sh
-cargo test       # stacking, physics, AI routing and stop lines, layout, projection, hitscan, sound, GPS, roadblocks, searchlight, rockets, grenades, caches, thrown bodies, contacts and job chains, every job's state machine
+cargo test       # stacking, physics, AI routing and stop lines, layout, districts, landmarks, water, sinking and swimming, projection, hitscan, sound, GPS, roadblocks, searchlight, rockets, grenades, caches, thrown bodies, contacts and job chains, every job's state machine
 cargo clippy --all-targets
 SINDICATE_SCREENSHOT=shot.png cargo run                         # renders offscreen, saves, quits
 SINDICATE_DEMO=drive SINDICATE_SHOT_AT=6 SINDICATE_SCREENSHOT=shot.png cargo run   # steal a car, drive in circles
@@ -87,4 +102,7 @@ SINDICATE_DEMO=missions SINDICATE_MISSION=defend SINDICATE_SHOT_AT=9.5 SINDICATE
 SINDICATE_DEMO=missions SINDICATE_MISSION=chase SINDICATE_LINE_SECS=1.5 SINDICATE_SHOT_AT=12.2 SINDICATE_SCREENSHOT=shot.png cargo run   # Marta's lines held for a capture
 SINDICATE_DEMO=heli SINDICATE_SHOT_AT=7 SINDICATE_SCREENSHOT=shot.png cargo run    # five stars: a roadblock ahead, the helicopter's searchlight (logged)
 SINDICATE_DEMO=boom SINDICATE_SHOT_AT=4.9 SINDICATE_SCREENSHOT=shot.png cargo run  # rocket into a parked car, grenade into a crowd, helicopter shot down, a cache taken (logged)
+SINDICATE_DEMO=harbour SINDICATE_SHOT_AT=3.3 SINDICATE_SCREENSHOT=shot.png cargo run   # drive off the quay: the car sinks, you swim back and climb out (logged)
+SINDICATE_DEMO=tour cargo run                                            # stands at each district and landmark in turn (logged)
+SINDICATE_DEMO=tour SINDICATE_SPOT=cranes SINDICATE_SHOT_AT=3 SINDICATE_SCREENSHOT=shot.png cargo run   # one spot: glasshill|kettle|lantern|docks|cranes|mast|hall|tower|cut
 ```

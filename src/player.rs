@@ -1,13 +1,15 @@
-//! The player on foot: walking, getting in and out of cars, and the people
-//! who run when you take theirs.
+//! The player on foot: walking, getting in and out of cars, swimming back to
+//! the quay after a car goes into the Cut, and the people who run when you
+//! take theirs.
 
 use std::sync::Arc;
 
 use bevy::prelude::*;
 
-use crate::art::models::{self, Look, PERSON_POSES, palette};
+use crate::art::models::{self, Look, PERSON_POSES, SWIM_FRAME, palette};
 use crate::util::rng::Rng;
-use crate::city::{City, Walls};
+use crate::city::layout::{EDGE, QUAY_EDGE, city_size, crane_rects, is_water};
+use crate::city::{City, FootWalls};
 use crate::crime::Offense;
 use crate::game::{GameRng, GameSet, dt};
 use crate::hud::Toast;
@@ -18,6 +20,7 @@ use crate::stacking::sheet::{SliceSheet, Voxel};
 use crate::vehicle::physics::{CIRCLE_RADIUS, CarInput, circle_vs_rect};
 use crate::combat::Downed;
 use crate::combat::police::Deployed;
+use crate::vehicle::water::Sinking;
 use crate::vehicle::{Car, CarKind, PlayerDriven, PoliceDriver, TrafficDriver};
 
 const RADIUS: f32 = 3.0;
@@ -36,7 +39,7 @@ impl Plugin for PlayerPlugin {
             .add_message::<TalkTo>()
             .add_systems(Startup, spawn_player)
             .add_systems(Update, enter_or_exit.in_set(GameSet::Input))
-            .add_systems(Update, (walk, ride_along, flee).in_set(GameSet::Physics))
+            .add_systems(Update, (walk, swim, ride_along, flee).in_set(GameSet::Physics))
             .add_systems(Update, forced_exit.in_set(GameSet::Rules));
     }
 }
@@ -44,6 +47,33 @@ impl Plugin for PlayerPlugin {
 #[derive(Component)]
 pub struct Player {
     pub driving: Option<Entity>,
+}
+
+/// The player in the water, swimming for the quay.
+#[derive(Component, Default)]
+pub struct Swimming;
+
+/// Swimming speed, world units per second.
+pub const SWIM: f32 = 24.0;
+
+/// Where a swimmer at `p` climbs out: straight up onto the quay, past the
+/// bollards and lamps, inside the city walls and beside any crane.
+pub fn climb_out_spot(p: Vec2) -> Vec2 {
+    let mut x = p.x.clamp(-EDGE + 6.0, city_size() + EDGE - 6.0);
+    for crane in crane_rects() {
+        if (crane.min.x - 6.0..=crane.max.x + 6.0).contains(&x) {
+            x = if x < crane.center().x { crane.min.x - 6.0 } else { crane.max.x + 6.0 };
+        }
+    }
+    Vec2::new(x, QUAY_EDGE + 12.0)
+}
+
+/// One stroke of `dt` seconds towards the quay: the new position, and
+/// whether the swimmer is out of the water.
+pub fn swim_step(p: Vec2, dt: f32) -> (Vec2, bool) {
+    let target = climb_out_spot(p);
+    let to = target - p;
+    if to.length() <= SWIM * dt { (target, true) } else { (p + to.normalize() * SWIM * dt, false) }
 }
 
 /// Someone running away from a carjacking.
@@ -66,6 +96,12 @@ pub struct Talker;
 pub struct TalkTo(pub Entity);
 
 type OtherTalker = (With<Talker>, Without<Player>);
+/// The player as walking moves them.
+type Walker<'a> = (Entity, &'a Player, &'a mut WorldPos, &'a mut Heading, &'a mut Gait, &'a mut DynamicStack, Has<Swimming>);
+/// The player while swimming.
+type Swimmer<'a> = (Entity, &'a mut WorldPos, &'a mut Heading, &'a mut DynamicStack);
+/// A car the player may get into or out of.
+type Seat<'a> = (Entity, &'a mut Car, Has<TrafficDriver>, Has<PoliceDriver>, Has<Sinking>);
 
 /// What E does on foot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,16 +183,23 @@ fn axis(keys: &ButtonInput<KeyCode>, pos: KeyCode, neg: KeyCode) -> f32 {
     f32::from(u8::from(keys.pressed(pos))) - f32::from(u8::from(keys.pressed(neg)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk(
+    mut commands: Commands,
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
-    walls: Res<Walls>,
+    walls: Res<FootWalls>,
     downed: Res<Downed>,
-    player: Single<(&Player, &mut WorldPos, &mut Heading, &mut Gait, &mut DynamicStack)>,
+    player: Single<Walker>,
     cars: Query<&Car>,
 ) {
-    let (player, mut pos, mut heading, mut gait, mut stack) = player.into_inner();
-    if player.driving.is_some() || downed.0.is_some() {
+    let (entity, player, mut pos, mut heading, mut gait, mut stack, swimming) = player.into_inner();
+    if player.driving.is_some() || downed.0.is_some() || swimming {
+        return;
+    }
+    // On foot the water's edge is a wall; anyone who ends up in the Cut swims.
+    if is_water(pos.0) {
+        commands.entity(entity).insert(Swimming);
         return;
     }
     // WASD is screen-relative: W walks up the screen, whatever way the streets run.
@@ -191,6 +234,33 @@ fn push_out<'a>(mut p: Vec2, walls: &[Rect], cars: impl Iterator<Item = &'a Car>
     p
 }
 
+/// The player in the water swims for the nearest point of the quay and
+/// climbs out.
+fn swim(
+    mut commands: Commands,
+    time: Res<Time>,
+    downed: Res<Downed>,
+    player: Single<Swimmer, (With<Player>, With<Swimming>)>,
+) {
+    if downed.0.is_some() {
+        return;
+    }
+    let (entity, mut pos, mut heading, mut stack) = player.into_inner();
+    let (next, out) = swim_step(pos.0, dt(&time));
+    if let Some(dir) = (next - pos.0).try_normalize()
+        && crate::vehicle::ai::wrap_angle(dir.to_angle() - heading.0).abs() > 0.3
+    {
+        heading.0 = dir.to_angle();
+    }
+    pos.0 = next;
+    stack.frame = SWIM_FRAME;
+    if out {
+        stack.frame = 0;
+        commands.entity(entity).remove::<Swimming>();
+        info!("water: player climbed out onto the quay at {:.0}", pos.0);
+    }
+}
+
 /// While driving, the player is wherever the car is.
 fn ride_along(player: Single<(&mut Player, &mut WorldPos)>, cars: Query<&Car>) {
     let (mut player, mut pos) = player.into_inner();
@@ -209,23 +279,26 @@ fn enter_or_exit(
     downed: Res<Downed>,
     mut images: ResMut<Assets<Image>>,
     art: Res<PersonArt>,
-    walls: Res<Walls>,
+    walls: Res<FootWalls>,
     mut rng: ResMut<GameRng>,
     mut toast: ResMut<Toast>,
     mut offenses: MessageWriter<Offense>,
     mut panic: MessageWriter<Panic>,
     mut talk: MessageWriter<TalkTo>,
-    player: Single<(&mut Player, &mut WorldPos, &mut Visibility)>,
-    mut cars: Query<(Entity, &mut Car, Has<TrafficDriver>, Has<PoliceDriver>)>,
+    player: Single<(&mut Player, &mut WorldPos, &mut Visibility, Has<Swimming>)>,
+    mut cars: Query<Seat>,
     talkers: Query<(Entity, &WorldPos), OtherTalker>,
 ) {
     if !keys.just_pressed(KeyCode::KeyE) || downed.0.is_some() {
         return;
     }
-    let (mut player, mut pos, mut visibility) = player.into_inner();
+    let (mut player, mut pos, mut visibility, swimming) = player.into_inner();
+    if swimming {
+        return;
+    }
 
     if let Some(entity) = player.driving.take() {
-        if let Ok((_, mut car, _, _)) = cars.get_mut(entity) {
+        if let Ok((_, mut car, ..)) = cars.get_mut(entity) {
             car.input = CarInput::default();
             pos.0 = exit_spot(&car, &walls.0);
         }
@@ -236,7 +309,8 @@ fn enter_or_exit(
 
     let nearest = cars
         .iter()
-        .map(|(e, car, traffic, police)| {
+        .filter(|(.., sinking)| !sinking)
+        .map(|(e, car, traffic, police, _)| {
             (e, car.state.pos.distance(pos.0), car.state, traffic, police || car.kind == CarKind::Police)
         })
         .min_by(|a, b| a.1.total_cmp(&b.1));
@@ -291,7 +365,7 @@ fn exit_spot(car: &Car, walls: &[Rect]) -> Vec2 {
 fn forced_exit(
     mut commands: Commands,
     mut requests: MessageReader<ForceExit>,
-    walls: Res<Walls>,
+    walls: Res<FootWalls>,
     player: Single<(&mut Player, &mut WorldPos, &mut Visibility)>,
     mut cars: Query<&mut Car>,
 ) {
@@ -314,7 +388,7 @@ type FleeingPerson<'a> =
 fn flee(
     mut commands: Commands,
     time: Res<Time>,
-    walls: Res<Walls>,
+    walls: Res<FootWalls>,
     mut people: Query<FleeingPerson, Without<Player>>,
 ) {
     let dt = dt(&time);
@@ -338,6 +412,47 @@ fn flee(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_swimmer_reaches_the_quay_and_climbs_out_clear_of_walls_and_water() {
+        let city = crate::city::layout::CityLayout::generate(crate::city::CITY_SEED);
+        let mut walls = city.walls();
+        walls.push(crate::city::layout::water());
+        // From under each crane's jib, off the city's ends, and in open water.
+        let starts = crane_rects().into_iter().map(|c| Vec2::new(c.center().x, QUAY_EDGE - 30.0)).chain([
+            Vec2::new(-EDGE + 1.0, QUAY_EDGE - 50.0),
+            Vec2::new(city_size() + EDGE - 1.0, QUAY_EDGE - 10.0),
+            Vec2::new(700.0, QUAY_EDGE - 80.0),
+        ]);
+        for start in starts {
+            assert!(is_water(start), "{start}");
+            let (mut p, mut t) = (start, 0.0);
+            loop {
+                let (next, out) = swim_step(p, 1.0 / 60.0);
+                assert!(next.distance(p) <= SWIM / 60.0 + 1e-3, "swims, never jumps");
+                p = next;
+                t += 1.0 / 60.0;
+                if out {
+                    break;
+                }
+                assert!(t < 12.0, "still swimming from {start} at {p}");
+            }
+            assert!(!is_water(p), "climbed out into the water at {p}");
+            assert!(walls.iter().all(|w| circle_vs_rect(p, RADIUS, *w).is_none()), "climbed out into a wall at {p}");
+        }
+    }
+
+    #[test]
+    fn the_waters_edge_is_a_wall_on_foot() {
+        let mut walls = crate::city::layout::CityLayout::generate(crate::city::CITY_SEED).walls();
+        walls.push(crate::city::layout::water());
+        // Walking south off the quay edge stops at it.
+        let mut p = Vec2::new(3.0 * crate::city::layout::BLOCK - 10.0, QUAY_EDGE + 8.0);
+        for _ in 0..120 {
+            p = push_out(p + Vec2::new(0.0, -1.0), &walls, std::iter::empty());
+        }
+        assert!(!is_water(p) && p.y >= QUAY_EDGE + RADIUS - 0.01, "walked into the Cut at {p}");
+    }
 
     #[test]
     fn e_talks_unless_a_car_is_nearer() {

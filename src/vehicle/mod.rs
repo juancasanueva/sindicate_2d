@@ -3,6 +3,7 @@
 pub mod ai;
 pub mod damage;
 pub mod physics;
+pub mod water;
 
 use std::sync::Arc;
 
@@ -29,10 +30,20 @@ impl Plugin for VehiclePlugin {
         app.insert_resource(CarArt::build())
             .init_resource::<BeamImage>()
             .init_resource::<damage::DamageArt>()
+            .init_resource::<water::WaterArt>()
             .add_message::<CarImpact>()
             .add_message::<damage::Explosion>()
             .add_systems(Update, (player_drive_input, traffic_ai).in_set(GameSet::Ai))
-            .add_systems(Update, (drive_cars, (damage_cars, damage::dent_on_impact)).chain().in_set(GameSet::Physics))
+            .add_systems(Update, (drive_cars, water::enter_water, (damage_cars, damage::dent_on_impact)).chain().in_set(GameSet::Physics))
+            .add_systems(Update, (water::sink_cars, water::swimmer_rings).in_set(GameSet::Rules))
+            .add_systems(Update, water::animate_water.in_set(GameSet::Present))
+            .add_systems(
+                Update,
+                water::show_sinking
+                    .in_set(GameSet::Present)
+                    .after(crate::stacking::render::place_on_screen)
+                    .before(crate::city::sort_around_buildings),
+            )
             .add_systems(Update, (maintain_traffic, update_headlights, crash_sounds).in_set(GameSet::Rules))
             .add_systems(
                 Update,
@@ -199,7 +210,7 @@ pub fn spawn_civilian(
     spawn_car(commands, images, art, &beam.0, CarKind::Civilian, paint, pos, heading)
 }
 
-fn player_drive_input(keys: Res<ButtonInput<KeyCode>>, mut cars: Query<&mut Car, With<PlayerDriven>>) {
+fn player_drive_input(keys: Res<ButtonInput<KeyCode>>, mut cars: Query<&mut Car, (With<PlayerDriven>, Without<water::Sinking>)>) {
     for mut car in &mut cars {
         let axis = |pos: KeyCode, neg: KeyCode| f32::from(keys.pressed(pos) as u8) - f32::from(keys.pressed(neg) as u8);
         car.input = CarInput {
@@ -271,13 +282,23 @@ fn crash_sounds(mut impacts: MessageReader<CarImpact>, cars: Query<&Car>, mut sf
 fn drive_cars(
     time: Res<Time>,
     walls: Res<Walls>,
-    mut cars: Query<(Entity, &mut Car, &mut WorldPos, &mut Heading)>,
+    mut cars: Query<(Entity, &mut Car, &mut WorldPos, &mut Heading, Has<water::Sinking>)>,
     mut impacts: MessageWriter<CarImpact>,
 ) {
     let dt = dt(&time);
-    for (entity, mut car, _, _) in &mut cars {
-        let input = if car.health > 0.0 { car.input } else { CarInput { throttle: 0.0, ..car.input } };
+    for (entity, mut car, _, _, sinking) in &mut cars {
+        // A sinking car has no engine or steering left, and the water holds it back.
+        let input = if sinking {
+            CarInput::default()
+        } else if car.health > 0.0 {
+            car.input
+        } else {
+            CarInput { throttle: 0.0, ..car.input }
+        };
         let mut state = physics::step(car.state, input, &car.spec, dt);
+        if sinking {
+            state.vel = water::water_drag(state.vel, dt);
+        }
         let toward = state.vel.try_normalize().unwrap_or(state.forward());
         let impact = physics::collide_with_walls(&mut state, &walls.0);
         car.state = state;
@@ -287,7 +308,7 @@ fn drive_cars(
     }
 
     let mut pairs = cars.iter_combinations_mut();
-    while let Some([(ea, mut a, _, _), (eb, mut b, _, _)]) = pairs.fetch_next() {
+    while let Some([(ea, mut a, ..), (eb, mut b, ..)]) = pairs.fetch_next() {
         if a.state.pos.distance_squared(b.state.pos) > 40.0 * 40.0 {
             continue;
         }
@@ -302,7 +323,7 @@ fn drive_cars(
         }
     }
 
-    for (_, car, mut pos, mut heading) in &mut cars {
+    for (_, car, mut pos, mut heading, _) in &mut cars {
         pos.0 = car.state.pos;
         heading.0 = car.state.heading;
     }

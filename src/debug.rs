@@ -21,6 +21,10 @@
 //!   Marta's chase and defend, Teo's getaway, Teo's speed bomb (blown on purpose, then retried),
 //!   and Vera's finale. `SINDICATE_MISSION=chase|defend|getaway|bomb|finale` plays only that one;
 //!   `SINDICATE_LINE_SECS` holds each dialogue line longer (default 0.35) for captures.
+//! - `SINDICATE_DEMO=harbour` gets into a car on the southern road and drives it off the quay into
+//!   the Cut (logged: the splash, the player thrown out, the swim to the quay, the car going under).
+//! - `SINDICATE_DEMO=tour` stands the player at each district and landmark in turn (logged);
+//!   `SINDICATE_SPOT=glasshill|kettle|lantern|docks|cranes|mast|hall|tower|cut` stays at one, for captures.
 
 use bevy::camera::RenderTarget;
 use bevy::prelude::*;
@@ -76,6 +80,12 @@ impl Plugin for DebugPlugin {
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("missions") {
             app.add_systems(Update, demo_missions.before(GameSet::Input));
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("harbour") {
+            app.add_systems(Update, demo_harbour.before(GameSet::Input));
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("tour") {
+            app.add_systems(Update, demo_tour.before(GameSet::Input));
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("drive") {
             app.add_systems(Update, demo_drive.before(GameSet::Input));
@@ -143,6 +153,113 @@ fn demo_drive(
             keys.press(KeyCode::KeyA);
         }
     }
+}
+
+/// Where the harbour demo drives off the quay: between two bollards.
+const HARBOUR_X: f32 = 3.0 * crate::city::layout::BLOCK - 10.0;
+
+/// Gets in a car, puts it on the southern road facing the Cut and floors it
+/// off the quay; the water systems log the splash, the player being thrown
+/// out and the car going under, the player systems the climb out.
+#[allow(clippy::too_many_arguments)]
+fn demo_harbour(
+    time: Res<Time>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut step: Local<u32>,
+    mut logged: Local<f32>,
+    mut heat: ResMut<crate::crime::Heat>,
+    mut dialogue: ResMut<crate::story::Dialogue>,
+    player: Single<(&Player, &mut WorldPos, Has<crate::player::Swimming>)>,
+    mut cars: Query<(&mut Car, Has<crate::vehicle::water::Sinking>), Without<Player>>,
+) {
+    let now = time.elapsed_secs();
+    let (player, mut pos, swimming) = player.into_inner();
+    keys.release(KeyCode::KeyE);
+    // Nobody calls the police on this one, and Vera's lines would cover the view.
+    heat.level = 0.0;
+    while dialogue.line().is_some() {
+        dialogue.advance();
+    }
+    match (*step, player.driving) {
+        (0, None) if now > 0.5 => {
+            let nearest = cars.iter().map(|(c, _)| c.state.pos).min_by(|a, b| a.distance(pos.0).total_cmp(&b.distance(pos.0)));
+            if let Some(at) = nearest {
+                pos.0 = at + Vec2::new(0.0, -12.0);
+                keys.press(KeyCode::KeyE);
+                *step = 1;
+            }
+        }
+        (1, Some(entity)) => {
+            if let Ok((mut car, _)) = cars.get_mut(entity) {
+                car.state = crate::vehicle::physics::CarState::new(Vec2::new(HARBOUR_X, 24.0), -std::f32::consts::FRAC_PI_2);
+                info!("harbour demo: on the southern road at {}, floored towards the Cut", car.state.pos);
+            }
+            keys.press(KeyCode::KeyW);
+            *step = 2;
+        }
+        (2, None) => {
+            keys.release(KeyCode::KeyW);
+            info!("harbour demo t={now:.2}: out of the car at {:.0}, swimming {swimming}", pos.0);
+            *step = 3;
+        }
+        (3, None) if !swimming => {
+            info!("harbour demo t={now:.2}: standing on the quay at {:.0}, in the water: {}", pos.0, crate::city::layout::is_water(pos.0));
+            *step = 4;
+        }
+        _ => {}
+    }
+    if (2..4).contains(&*step) && now - *logged >= 0.25 {
+        *logged = now;
+        let sinking: Vec<String> = cars.iter().filter(|(_, s)| *s).map(|(c, _)| format!("{:.0} speed {:.0}", c.state.pos, c.state.vel.length())).collect();
+        info!("harbour demo t={now:.2}: player {:.0} swimming {swimming}, sinking cars {sinking:?}", pos.0);
+    }
+}
+
+/// Places to stand for a look at each district and landmark.
+fn tour_spots() -> Vec<(&'static str, Vec2)> {
+    use crate::city::layout::BLOCK;
+    vec![
+        ("glasshill", Vec2::new(5.0, 5.0) * BLOCK),
+        ("kettle", Vec2::new(2.0, 5.0) * BLOCK),
+        ("lantern", Vec2::new(8.0, 4.0) * BLOCK),
+        ("docks", Vec2::new(6.0, 1.0) * BLOCK),
+        ("cranes", Vec2::new(850.0, -30.0)),
+        ("mast", Vec2::new(1032.0, 374.0)),
+        ("hall", Vec2::new(1060.0, 520.0)),
+        ("tower", Vec2::new(326.0, 554.0)),
+        ("cut", Vec2::new(470.0, -40.0)),
+    ]
+}
+
+/// Stands the player at each tour spot in turn, or at `SINDICATE_SPOT` only.
+fn demo_tour(
+    time: Res<Time>,
+    mut at: Local<Option<usize>>,
+    mut dialogue: ResMut<crate::story::Dialogue>,
+    mut heat: ResMut<crate::crime::Heat>,
+    player: Single<&mut WorldPos, With<Player>>,
+) {
+    let now = time.elapsed_secs();
+    heat.level = 0.0;
+    while dialogue.line().is_some() {
+        dialogue.advance();
+    }
+    if now < 0.3 {
+        return;
+    }
+    let spots = tour_spots();
+    let only = std::env::var("SINDICATE_SPOT").ok();
+    let index = match &only {
+        Some(name) => spots.iter().position(|(n, _)| n == name).unwrap_or(0),
+        None => (((now - 0.3) / 2.5) as usize).min(spots.len() - 1),
+    };
+    if *at == Some(index) {
+        return;
+    }
+    *at = Some(index);
+    let (name, spot) = spots[index];
+    player.into_inner().0 = spot;
+    info!("tour t={now:.1}: {name} at {spot:.0}, district {}", crate::city::layout::district_at(spot).name());
 }
 
 fn demo_wreck(

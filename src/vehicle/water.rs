@@ -1,0 +1,353 @@
+//! The Cut: a car that goes off the quay sinks. It slows sharply, bobs,
+//! darkens and shrinks under the surface with bubbles, then is gone; whoever
+//! drove it is thrown out and swims for the quay. Splashes, bubbles and
+//! rings on the water.
+
+use bevy::prelude::*;
+
+use super::damage::Burning;
+use super::{Car, PlayerDriven, PoliceDriver, TrafficDriver};
+use crate::art::textures;
+use crate::audio::{Sfx, Sound};
+use crate::city::layout::is_water;
+use crate::game::{GameRng, dt};
+use crate::hud::Toast;
+use crate::player::{Player, Swimming};
+use crate::projection::{self, z};
+use crate::stacking::render::WorldPos;
+
+/// Seconds from hitting the water until the car is gone.
+pub const SINK_TIME: f32 = 2.6;
+/// Seconds in the water before the driver is out of the car.
+pub const EJECT_AT: f32 = 0.6;
+/// How fast water stops a car (speed falls by e every 1/drag seconds).
+pub const WATER_DRAG: f32 = 3.5;
+/// Draw layer of splashes and bubbles: over the water and anything on it.
+const SPRAY_Z: f32 = z::OBJECTS + 15.0;
+
+/// A car going down in the Cut.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sinking {
+    /// Seconds since it hit the water.
+    pub t: f32,
+    pub ejected: bool,
+}
+
+/// What happens to a sinking car this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SinkStep {
+    Sinking,
+    /// The driver gets out now (once).
+    EjectDriver,
+    /// It is under: remove it.
+    Gone,
+}
+
+/// How a sinking car is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SinkLook {
+    pub scale: f32,
+    /// Brightness, 1 = as normal.
+    pub shade: f32,
+    pub alpha: f32,
+    /// Screen pixels: bobbing up and down, and settling lower.
+    pub bob: f32,
+    pub settle: f32,
+}
+
+impl Sinking {
+    pub fn tick(&mut self, dt: f32) -> SinkStep {
+        self.t += dt;
+        if self.t >= SINK_TIME {
+            return SinkStep::Gone;
+        }
+        if !self.ejected && self.t >= EJECT_AT {
+            self.ejected = true;
+            return SinkStep::EjectDriver;
+        }
+        SinkStep::Sinking
+    }
+
+    pub fn look(&self) -> SinkLook {
+        let p = (self.t / SINK_TIME).clamp(0.0, 1.0);
+        SinkLook {
+            scale: 1.0 - 0.5 * p,
+            // Darkest early: the water closes over it fast.
+            shade: 1.0 - 0.8 * p.sqrt(),
+            alpha: if p < 0.5 { 1.0 } else { 1.0 - (p - 0.5) / 0.5 },
+            bob: (self.t * 7.0).sin() * 1.5 * (1.0 - p),
+            settle: 6.0 * p,
+        }
+    }
+}
+
+/// A car's velocity after `dt` seconds of being dragged by the water.
+pub fn water_drag(vel: Vec2, dt: f32) -> Vec2 {
+    vel * (-WATER_DRAG * dt).exp()
+}
+
+#[derive(Resource)]
+pub struct WaterArt {
+    rings: Vec<Handle<Image>>,
+}
+
+impl FromWorld for WaterArt {
+    fn from_world(world: &mut World) -> Self {
+        let mut images = world.resource_mut::<Assets<Image>>();
+        Self { rings: [3.0, 5.0, 7.5, 10.0].iter().map(|&r| images.add(textures::ripple(r).to_image())).collect() }
+    }
+}
+
+/// A ring spreading on the water.
+#[derive(Component)]
+pub struct Ring {
+    age: f32,
+    life: f32,
+}
+
+/// A droplet or bubble in screen space: flies, falls (or rises), pops.
+#[derive(Component)]
+pub struct Spray {
+    vel: Vec2,
+    gravity: f32,
+    ttl: f32,
+}
+
+/// Cars that reach the water start sinking: nobody drives them any more
+/// (traffic and police brains let go), fire goes out, and it splashes.
+#[allow(clippy::too_many_arguments)]
+pub fn enter_water(
+    mut commands: Commands,
+    art: Res<WaterArt>,
+    mut rng: ResMut<GameRng>,
+    mut toast: ResMut<Toast>,
+    mut sfx: MessageWriter<Sfx>,
+    cars: Query<(Entity, &Car, Has<PlayerDriven>), Without<Sinking>>,
+) {
+    for (entity, car, driven) in &cars {
+        if !is_water(car.state.pos) {
+            continue;
+        }
+        commands.entity(entity).remove::<(TrafficDriver, PoliceDriver, Burning)>().insert(Sinking::default());
+        sfx.write(Sfx { sound: Sound::Splash, pos: car.state.pos, loudness: 1.0 });
+        info!("water: car went into the Cut at {:.0}, {:.0} fast{}", car.state.pos, car.state.vel.length(), if driven { ", the player inside" } else { "" });
+        if driven {
+            toast.show("Into the Cut!");
+        }
+        let screen = projection::to_screen(car.state.pos);
+        let rng = &mut rng.0;
+        for _ in 0..14 {
+            let vel = Vec2::new(rng.range_f32(-40.0, 40.0), rng.range_f32(40.0, 110.0));
+            commands.spawn((
+                Sprite::from_color(Color::srgba(0.75, 0.85, 1.0, 0.85), Vec2::splat(2.0)),
+                Transform::from_translation((screen + Vec2::new(rng.range_f32(-10.0, 10.0), 4.0)).extend(SPRAY_Z)),
+                Spray { vel, gravity: -260.0, ttl: rng.range_f32(0.35, 0.6) },
+            ));
+        }
+        spawn_ring(&mut commands, &art, car.state.pos, 1.2);
+    }
+}
+
+fn spawn_ring(commands: &mut Commands, art: &WaterArt, pos: Vec2, life: f32) {
+    commands.spawn((
+        WorldPos(pos),
+        crate::stacking::render::Depth::Fixed(z::DECAL + 0.6),
+        Sprite { image: art.rings[0].clone(), color: Color::srgba(1.0, 1.0, 1.0, 0.9), ..default() },
+        Transform::default(),
+        Ring { age: 0.0, life },
+    ));
+}
+
+type PlayerSeat<'a> = (Entity, &'a mut Player, &'a mut WorldPos, &'a mut Visibility);
+
+/// Sinking cars go down: bubbles rise, the driver is thrown out to swim,
+/// and the car is removed once it is under.
+#[allow(clippy::too_many_arguments)]
+pub fn sink_cars(
+    mut commands: Commands,
+    time: Res<Time>,
+    art: Res<WaterArt>,
+    mut rng: ResMut<GameRng>,
+    mut toast: ResMut<Toast>,
+    mut cars: Query<(Entity, &Car, &mut Sinking), Without<Player>>,
+    player: Single<PlayerSeat, Without<Car>>,
+) {
+    let dt = dt(&time);
+    let (player_entity, mut player, mut pos, mut visibility) = player.into_inner();
+    for (entity, car, mut sinking) in &mut cars {
+        let before = sinking.t;
+        let step = sinking.tick(dt);
+        if step != SinkStep::Sinking && player.driving == Some(entity) {
+            player.driving = None;
+            commands.entity(entity).remove::<PlayerDriven>();
+            pos.0 = car.state.pos;
+            *visibility = Visibility::Inherited;
+            commands.entity(player_entity).insert(Swimming);
+            toast.show("Swim for the quay!");
+            info!("water: player thrown out of the sinking car at {:.0}", car.state.pos);
+        }
+        if step == SinkStep::Gone {
+            info!("water: car sank after {:.1} s at {:.0}", sinking.t, car.state.pos);
+            commands.entity(entity).despawn();
+            continue;
+        }
+        // Bubbles, thicker as it goes under; a ring now and then.
+        let rng = &mut rng.0;
+        if (sinking.t / 0.09).floor() != (before / 0.09).floor() {
+            let screen = projection::to_screen(car.state.pos) + Vec2::new(rng.range_f32(-9.0, 9.0), rng.range_f32(-2.0, 6.0));
+            commands.spawn((
+                Sprite::from_color(Color::srgba(0.7, 0.82, 1.0, 0.8), Vec2::splat(if rng.chance(0.3) { 2.0 } else { 1.0 })),
+                Transform::from_translation(screen.extend(SPRAY_Z)),
+                Spray { vel: Vec2::new(rng.range_f32(-4.0, 4.0), rng.range_f32(8.0, 18.0)), gravity: 0.0, ttl: rng.range_f32(0.3, 0.7) },
+            ));
+        }
+        if (sinking.t / 0.7).floor() != (before / 0.7).floor() {
+            spawn_ring(&mut commands, &art, car.state.pos, 1.0);
+        }
+    }
+}
+
+/// A swimmer leaves rings behind as they go.
+pub fn swimmer_rings(
+    mut commands: Commands,
+    time: Res<Time>,
+    art: Res<WaterArt>,
+    mut since: Local<f32>,
+    swimmers: Query<&WorldPos, With<Swimming>>,
+) {
+    *since += time.delta_secs();
+    if *since < 0.3 {
+        return;
+    }
+    *since = 0.0;
+    for pos in &swimmers {
+        spawn_ring(&mut commands, &art, pos.0, 0.9);
+    }
+}
+
+/// Draws sinking cars smaller, darker and fading, bobbing as they settle.
+/// Runs after cars are placed on screen.
+pub fn show_sinking(mut cars: Query<(&Sinking, &mut Transform, &mut Sprite)>) {
+    for (sinking, mut transform, mut sprite) in &mut cars {
+        let look = sinking.look();
+        transform.scale = Vec3::new(look.scale, look.scale, 1.0);
+        transform.translation.y += (look.bob - look.settle).round();
+        let s = look.shade;
+        sprite.color = Color::srgba(s * 0.8, s * 0.9, s, look.alpha);
+    }
+}
+
+pub fn animate_water(
+    mut commands: Commands,
+    time: Res<Time>,
+    art: Res<WaterArt>,
+    mut rings: Query<(Entity, &mut Ring, &mut Sprite), Without<Spray>>,
+    mut spray: Query<(Entity, &mut Spray, &mut Transform)>,
+) {
+    let dt = dt(&time);
+    for (entity, mut ring, mut sprite) in &mut rings {
+        ring.age += dt;
+        if ring.age >= ring.life {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        let k = ring.age / ring.life;
+        let frame = ((k * art.rings.len() as f32) as usize).min(art.rings.len() - 1);
+        if sprite.image != art.rings[frame] {
+            sprite.image = art.rings[frame].clone();
+        }
+        sprite.color = Color::srgba(1.0, 1.0, 1.0, 0.9 * (1.0 - k));
+    }
+    for (entity, mut drop, mut transform) in &mut spray {
+        drop.ttl -= dt;
+        if drop.ttl <= 0.0 {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        drop.vel.y += drop.gravity * dt;
+        transform.translation += (drop.vel * dt).extend(0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::city::layout::{BLOCK, QUAY_EDGE};
+    use crate::vehicle::physics::{CarInput, CarSpec, CarState, collide_with_walls, step};
+
+    #[test]
+    fn a_sinking_car_ejects_its_driver_once_then_is_gone() {
+        let mut sinking = Sinking::default();
+        let mut steps = Vec::new();
+        let dt = 1.0 / 60.0;
+        let mut t = 0.0;
+        loop {
+            let s = sinking.tick(dt);
+            t += dt;
+            steps.push(s);
+            if s == SinkStep::Gone {
+                break;
+            }
+            assert!(t < 10.0, "never sank");
+        }
+        assert_eq!(steps.iter().filter(|s| **s == SinkStep::EjectDriver).count(), 1);
+        let eject = steps.iter().position(|s| *s == SinkStep::EjectDriver).unwrap() as f32 * dt;
+        assert!((eject - EJECT_AT).abs() < 2.0 * dt, "out after {eject}");
+        assert!((t - SINK_TIME).abs() < 2.0 * dt, "gone after {t}");
+        assert!((2.0..=3.0).contains(&SINK_TIME));
+    }
+
+    #[test]
+    fn it_shrinks_darkens_and_fades_as_it_goes_under() {
+        let at = |t: f32| Sinking { t, ejected: false }.look();
+        let (start, middle, end) = (at(0.0), at(SINK_TIME / 2.0), at(SINK_TIME));
+        assert_eq!((start.scale, start.shade, start.alpha), (1.0, 1.0, 1.0));
+        assert!(middle.scale < start.scale && end.scale < middle.scale);
+        assert!(middle.shade < start.shade && end.shade < middle.shade);
+        assert!(end.alpha <= 0.0 && middle.alpha > 0.5);
+        assert!(end.settle > start.settle);
+        // It bobs while afloat.
+        let bobs: Vec<f32> = (0..20).map(|i| at(i as f32 * 0.05).bob).collect();
+        assert!(bobs.iter().any(|b| *b > 0.5) && bobs.iter().any(|b| *b < -0.5));
+    }
+
+    #[test]
+    fn water_stops_a_car_sharply() {
+        let mut vel = Vec2::new(0.0, -240.0);
+        let dt = 1.0 / 60.0;
+        let mut slid = 0.0;
+        for _ in 0..30 {
+            vel = water_drag(vel, dt);
+            slid += vel.length() * dt;
+        }
+        assert!(vel.length() < 240.0 * 0.2, "still at {}", vel.length());
+        // Even a car at top speed stops well short of the barges.
+        let mut v = 250.0;
+        let mut total = 0.0;
+        for _ in 0..(SINK_TIME / dt) as usize {
+            v *= (-WATER_DRAG * dt).exp();
+            total += v * dt;
+        }
+        assert!(total < 90.0, "slides {total}");
+        assert!(slid > 0.0);
+    }
+
+    #[test]
+    fn a_car_driven_south_off_the_quay_ends_up_in_the_water() {
+        let city = crate::city::layout::CityLayout::generate(crate::city::CITY_SEED);
+        let walls = city.walls();
+        let mut state = CarState::new(Vec2::new(3.0 * BLOCK - 10.0, 0.0), -std::f32::consts::FRAC_PI_2);
+        let dt = 1.0 / 60.0;
+        let mut wet = None;
+        for i in 0..240 {
+            state = step(state, CarInput { throttle: 1.0, ..Default::default() }, &CarSpec::CIVILIAN, dt);
+            assert_eq!(collide_with_walls(&mut state, &walls), 0.0, "hit something at {}", state.pos);
+            if is_water(state.pos) {
+                wet = Some(i);
+                break;
+            }
+        }
+        assert!(wet.is_some(), "never reached the water, stopped at {}", state.pos);
+        assert!(state.pos.y < QUAY_EDGE);
+    }
+}

@@ -6,7 +6,7 @@ use std::f32::consts::{PI, TAU};
 use bevy::math::Vec2;
 
 use super::physics::{CarInput, CarState};
-use crate::city::layout::{BLOCK, Dir, GRID, Light, ROAD_HALF, lane_point, nearest_line, on_grid};
+use crate::city::layout::{BLOCK, Dir, GRID, Light, ROAD_HALF, ashore, lane_point, nearest_line, on_grid};
 use crate::util::rng::Rng;
 
 pub fn wrap_angle(a: f32) -> f32 {
@@ -142,8 +142,10 @@ fn step(dir: Dir, line: i32) -> i32 {
     }
 }
 
-/// Where a police car should drive to reach `goal` along the road grid.
+/// Where a police car should drive to reach `goal` along the road grid;
+/// never into the Cut, even for a goal in the water.
 pub fn police_target(pos: Vec2, goal: Vec2) -> Vec2 {
+    let goal = ashore(goal);
     if pos.distance(goal) < 110.0 {
         return goal;
     }
@@ -187,10 +189,11 @@ const BOX_SIDE: f32 = 15.0;
 /// `role` is its rank by distance among the cars closing in (0 = nearest).
 /// A moving player gets rammed: every car aims where the player is heading.
 /// A slow one gets boxed in: cars pull up at the front, the back, then the sides.
+/// Goals in the Cut are pulled back onto the road: police never drive into it.
 pub fn police_goal(role: usize, me: &CarState, player: &CarState) -> (Vec2, f32) {
     if player.vel.length() > BOX_SPEED {
         let lead = (me.pos.distance(player.pos) / 250.0).clamp(0.0, 1.0);
-        return (player.pos + player.vel * lead, 260.0);
+        return (ashore(player.pos + player.vel * lead), 260.0);
     }
     let forward = player.forward();
     let right = Vec2::new(forward.y, -forward.x);
@@ -200,6 +203,7 @@ pub fn police_goal(role: usize, me: &CarState, player: &CarState) -> (Vec2, f32)
         n => player.pos + right * BOX_SIDE * if n % 2 == 0 { 1.0 } else { -1.0 },
     };
     // Slow down on the way in and stop on the spot.
+    let spot = ashore(spot);
     let cruise = ((me.pos.distance(spot) - 4.0) * 2.0).clamp(0.0, 200.0);
     (spot, cruise)
 }
@@ -292,6 +296,43 @@ mod tests {
             assert!(on_road(state.pos), "left the road at {}", state.pos);
         }
         assert!(intersections >= 5, "only crossed {intersections} intersections");
+    }
+
+    #[test]
+    fn traffic_never_drives_into_the_water() {
+        use crate::city::layout::is_water;
+        // Cars on every road, the southern one along the quay most of all.
+        for (seed, (dir, road)) in [(Dir::East, 0), (Dir::West, 0), (Dir::South, 2), (Dir::South, 7), (Dir::North, 5), (Dir::West, 4)].into_iter().enumerate() {
+            let mut rng = Rng::new(seed as u64 + 11);
+            let start = lane_point(dir, road, 1.5 * BLOCK);
+            let mut state = CarState::new(start, dir.vec().to_angle());
+            let mut route = Route::new(dir, road, start);
+            let dt = 1.0 / 60.0;
+            for _ in 0..60 * 90 {
+                route.update(state.pos, &mut rng);
+                assert!(!is_water(route.target()), "route aims into the water at {}", route.target());
+                state = drive(state, seek(&state, route.target(), 85.0), &CarSpec::CIVILIAN, dt);
+                assert!(!is_water(state.pos), "drove into the water at {}", state.pos);
+            }
+        }
+    }
+
+    #[test]
+    fn police_never_aim_into_the_water() {
+        use crate::city::layout::{QUAY_EDGE, is_water};
+        let swimmer = Vec2::new(600.0, QUAY_EDGE - 40.0);
+        for from in [Vec2::new(600.0, 0.0), Vec2::new(620.0, -20.0), Vec2::new(900.0, 3.0 * BLOCK)] {
+            assert!(!is_water(police_target(from, swimmer)), "from {from}");
+        }
+        // Ramming a car heading off the quay, or boxing in one sitting at the edge.
+        let me = CarState::new(Vec2::new(600.0, 10.0), 0.0);
+        let mut player = CarState::new(Vec2::new(620.0, QUAY_EDGE + 4.0), -std::f32::consts::FRAC_PI_2);
+        player.vel = Vec2::new(0.0, -200.0);
+        assert!(!is_water(police_goal(0, &me, &player).0));
+        player.vel = Vec2::ZERO;
+        for role in 0..4 {
+            assert!(!is_water(police_goal(role, &me, &player).0), "role {role}");
+        }
     }
 
     #[test]

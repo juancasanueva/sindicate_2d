@@ -167,12 +167,16 @@ mod tests {
         for (i, p) in spots.iter().enumerate() {
             assert!(!on_road(*p), "{p} on the road");
             assert!(walls.iter().all(|w| circle_vs_rect(*p, 3.0, *w).is_none()), "{p} inside a wall");
+            assert!(layout.landmarks.iter().all(|l| !l.art_rect().inflate(3.0).contains(*p)), "{p} under a landmark");
+            assert!(!crate::city::layout::is_water(*p), "{p} in the water");
             for q in &spots[i + 1..] {
                 assert!(p.distance(*q) > 400.0, "{p} and {q} too close");
             }
         }
-        // Vera is by her shop, where cars are delivered.
+        // Vera is by her shop, where cars are delivered; each stands in their own district.
         assert!(spots[0].distance(layout.garage_drop) < 60.0);
+        use crate::city::layout::{District, district_at};
+        assert_eq!(spots.iter().map(|p| district_at(*p)).collect::<Vec<_>>(), [District::LanternMile, District::KettleRow, District::Cutwater]);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use bevy::prelude::*;
 
 use super::{Downed, Health, Knocked, ray, spawn_tracer};
 use crate::audio::{Sfx, Sound};
-use crate::city::Walls;
+use crate::city::{FootWalls, Walls};
 use crate::crime::Heat;
 use crate::game::{GameRng, dt};
 use crate::player::{Fleeing, Gait, PersonArt, Player};
@@ -117,7 +117,7 @@ type OfficerParts<'a> = (&'a mut Officer, &'a mut WorldPos, &'a mut Heading, &'a
 pub(super) fn officers_act(
     mut commands: Commands,
     time: Res<Time>,
-    walls: Res<Walls>,
+    (walls, foot): (Res<Walls>, Res<FootWalls>),
     downed: Res<Downed>,
     mut rng: ResMut<GameRng>,
     mut officers: Query<OfficerParts, (Without<Knocked>, Without<Player>)>,
@@ -142,7 +142,8 @@ pub(super) fn officers_act(
             let goal = if blind { crate::vehicle::ai::police_target(pos.0, target.0) } else { target.0 };
             let way = (goal - pos.0).normalize_or_zero();
             let mut next = pos.0 + way * WALK * dt;
-            for wall in &walls.0 {
+            // On foot, the water's edge stops them too.
+            for wall in foot.0.iter() {
                 if let Some((push, _)) = circle_vs_rect(next, 3.0, *wall) {
                     next += push;
                 }

@@ -186,6 +186,26 @@ pub fn launch() -> Vec<f32> {
         .collect()
 }
 
+/// A heavy splash: a slap of white water, a roar that dulls as it falls
+/// back, then a few gulping bubbles.
+pub fn splash() -> Vec<f32> {
+    let len = seconds(1.2);
+    let mut rng = Rng::new(13);
+    let mut low = 0.0f32;
+    (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let noise = rng.range_f32(-1.0, 1.0);
+            // The filter closes as the spray falls back.
+            low += (noise - low) * (0.5 * (-t * 3.0).exp() + 0.04);
+            let slap = noise * (-t * 25.0).exp();
+            let roar = low * 1.4 * (-t * 3.2).exp();
+            let gulp = (TAU * (180.0 + 90.0 * (t * 9.0).fract()) * t).sin() * 0.25 * ((t - 0.35).max(0.0) * 6.0).min(1.0) * (-t * 2.5).exp();
+            ((slap + roar + gulp) * 1.5).tanh() * 0.8 * envelope(i, len, 10, seconds(0.15))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,7 +223,7 @@ mod tests {
 
     #[test]
     fn every_sound_stays_in_range_and_is_audible() {
-        for (name, s) in [("horn", horn()), ("siren", siren()), ("rain", rain()), ("rotor", rotor()), ("gunshot", gunshot()), ("crash", crash()), ("explosion", explosion()), ("launch", launch())] {
+        for (name, s) in [("horn", horn()), ("siren", siren()), ("rain", rain()), ("rotor", rotor()), ("gunshot", gunshot()), ("crash", crash()), ("explosion", explosion()), ("launch", launch()), ("splash", splash())] {
             assert!(!s.is_empty(), "{name}");
             assert!(s.iter().all(|x| x.abs() <= 1.0), "{name} clips");
             assert!(s.iter().any(|x| x.abs() > 0.1), "{name} is silent");
@@ -212,7 +232,7 @@ mod tests {
 
     #[test]
     fn one_shots_start_and_end_quietly() {
-        for s in [horn(), gunshot(), crash(), explosion(), launch()] {
+        for s in [horn(), gunshot(), crash(), explosion(), launch(), splash()] {
             assert!(s[0].abs() < 0.05 && s[s.len() - 1].abs() < 0.05);
         }
     }

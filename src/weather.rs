@@ -1,5 +1,5 @@
 //! Rain: streaks that fall across the view, splash on the street and ring
-//! the puddles.
+//! the puddles and the Cut; glints of light rippling on the water.
 
 use bevy::prelude::*;
 
@@ -20,7 +20,7 @@ pub struct WeatherPlugin;
 
 impl Plugin for WeatherPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, spawn_rain).add_systems(Update, (rain, ripple).in_set(GameSet::Present));
+        app.add_systems(Startup, spawn_rain).add_systems(Update, (rain, ripple, glint_water).in_set(GameSet::Present));
     }
 }
 
@@ -43,6 +43,65 @@ struct Ripple {
 
 #[derive(Resource)]
 struct RippleFrames(Vec<Handle<Image>>);
+
+/// A short streak of light on a ripple of the Cut, fading in and out.
+#[derive(Component)]
+struct Glint {
+    age: f32,
+    life: f32,
+    color: [f32; 3],
+}
+
+/// Glints kept on the water in view.
+const GLINTS: usize = 90;
+
+/// How bright a glint is `age` seconds into its `life`: in, then out.
+fn glint_alpha(age: f32, life: f32) -> f32 {
+    if age <= 0.0 || age >= life { 0.0 } else { (age / life * std::f32::consts::PI).sin() * 0.55 }
+}
+
+/// Keeps the water in view rippling: streaks of reflected light, mostly
+/// cold, some warm from the quay lamps, that come and go.
+fn glint_water(
+    mut commands: Commands,
+    time: Res<Time>,
+    view: Res<View>,
+    mut rng: ResMut<GameRng>,
+    mut glints: Query<(Entity, &mut Glint, &mut Sprite)>,
+) {
+    let dt = dt(&time);
+    let mut alive = 0;
+    for (entity, mut glint, mut sprite) in &mut glints {
+        glint.age += dt;
+        if glint.age >= glint.life {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        alive += 1;
+        let [r, g, b] = glint.color;
+        sprite.color = Color::srgba(r, g, b, glint_alpha(glint.age, glint.life));
+    }
+    let half = view.size / 2.0;
+    let rng = &mut rng.0;
+    // A few tries a frame: most of the view may be dry.
+    for _ in 0..24 {
+        if alive >= GLINTS {
+            break;
+        }
+        let at = (view.center + Vec2::new(rng.range_f32(-half.x, half.x), rng.range_f32(-half.y, half.y))).round();
+        if textures::wetness(from_screen(at)) < 1.0 || !crate::city::layout::shows_water(from_screen(at)) {
+            continue;
+        }
+        let color = if rng.chance(0.18) { [1.0, 0.74, 0.42] } else { [0.55, 0.68, 0.95] };
+        let length = rng.range_i32(2, 6) as f32;
+        commands.spawn((
+            Sprite::from_color(Color::NONE, Vec2::new(length, 1.0)),
+            Transform::from_xyz(at.x, at.y, z::DECAL + 0.4),
+            Glint { age: 0.0, life: rng.range_f32(0.6, 1.6), color },
+        ));
+        alive += 1;
+    }
+}
 
 const DROP_COLOR: Color = Color::srgba(0.62, 0.72, 0.95, 0.45);
 const SPLASH_COLOR: Color = Color::srgba(0.7, 0.8, 1.0, 0.55);
@@ -80,9 +139,12 @@ fn rain(
         if drop.ttl <= 0.0 {
             // The drop hit the street here.
             let at = (view.center + drop.offset).round();
-            if textures::wetness(from_screen(at)) >= 1.0 {
+            let ground = from_screen(at);
+            let on_water = crate::city::layout::shows_water(ground);
+            // Open water would be one mass of rings: ring a third of it, fainter.
+            if textures::wetness(ground) >= 1.0 && (!on_water || rng.0.chance(0.35)) {
                 commands.spawn((
-                    Sprite::from_image(frames.0[0].clone()),
+                    Sprite { image: frames.0[0].clone(), color: Color::srgba(1.0, 1.0, 1.0, if on_water { 0.55 } else { 1.0 }), ..default() },
                     Transform::from_xyz(at.x, at.y, z::DECAL + 0.5),
                     Ripple { age: 0.0 },
                 ));
@@ -130,6 +192,14 @@ fn ripple_frame(age: f32) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glints_fade_in_and_out() {
+        assert_eq!(glint_alpha(0.0, 1.0), 0.0);
+        assert!(glint_alpha(0.5, 1.0) > glint_alpha(0.1, 1.0));
+        assert!(glint_alpha(0.5, 1.0) > glint_alpha(0.9, 1.0));
+        assert_eq!(glint_alpha(1.0, 1.0), 0.0);
+    }
 
     #[test]
     fn ripples_grow_then_vanish() {

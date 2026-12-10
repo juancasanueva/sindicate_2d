@@ -35,6 +35,8 @@ pub enum Sound {
     Explosion,
     /// A rocket leaving the launcher.
     Launch,
+    /// A car going into the water.
+    Splash,
 }
 
 /// Play a one-shot at a world position, `loudness` in 0..=1.
@@ -52,6 +54,7 @@ pub struct Sounds {
     crash: Handle<AudioSource>,
     explosion: Handle<AudioSource>,
     launch: Handle<AudioSource>,
+    splash: Handle<AudioSource>,
     siren: Handle<AudioSource>,
     rotor: Handle<AudioSource>,
     rain: Handle<AudioSource>,
@@ -67,6 +70,7 @@ impl FromWorld for Sounds {
             crash: add(synth::crash()),
             explosion: add(synth::explosion()),
             launch: add(synth::launch()),
+            splash: add(synth::splash()),
             siren: add(synth::siren()),
             rotor: add(synth::rotor()),
             rain: add(synth::rain()),
@@ -118,6 +122,7 @@ fn play_sfx(
             Sound::Crash => &sounds.crash,
             Sound::Explosion => &sounds.explosion,
             Sound::Launch => &sounds.launch,
+            Sound::Splash => &sounds.splash,
         };
         commands.spawn((AudioPlayer::new(source.clone()), PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume))));
     }

@@ -5,7 +5,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 use crate::city::City;
-use crate::city::layout::{BLOCK, GRID, ROAD_HALF, SIDEWALK, nearest_line, on_road};
+use crate::city::layout::{BLOCK, FAR_BANK, GRID, ROAD_HALF, SIDEWALK, nearest_line, on_quay, on_road, shows_water};
 use crate::jobs::Waypoint;
 use crate::player::Player;
 use crate::projection;
@@ -42,8 +42,14 @@ pub struct Minimap {
     base: BaseMap,
 }
 
-/// The whole city drawn once, top-down and axis-aligned.
+const WATER: Rgba = [22, 44, 78, 255];
+const QUAY: Rgba = [50, 52, 62, 255];
+const LANDMARK: Rgba = [64, 54, 78, 255];
+
+/// The whole city drawn once, top-down and axis-aligned, with the Cut to the south.
 struct BaseMap {
+    /// World point of pixel (0, 0).
+    origin: Vec2,
     w: usize,
     h: usize,
     px: Vec<Rgba>,
@@ -52,11 +58,22 @@ struct BaseMap {
 impl BaseMap {
     fn draw(city: &City) -> Self {
         let span = GRID as f32 * BLOCK + 2.0 * MARGIN;
+        let origin = Vec2::new(-MARGIN, FAR_BANK - MARGIN / 2.0);
         let w = (span / BASE_SCALE) as usize;
-        let mut px = vec![[14, 15, 24, 255]; w * w];
-        for y in 0..w {
+        let h = ((GRID as f32 * BLOCK + MARGIN - origin.y) / BASE_SCALE) as usize;
+        let mut px = vec![[14, 15, 24, 255]; w * h];
+        for y in 0..h {
             for x in 0..w {
-                let p = Vec2::new(x as f32, y as f32) * BASE_SCALE - Vec2::splat(MARGIN);
+                let p = origin + Vec2::new(x as f32, y as f32) * BASE_SCALE;
+                if shows_water(p) {
+                    px[y * w + x] = WATER;
+                    continue;
+                }
+                let landmark = || city.0.landmarks.iter().any(|l| l.rect.contains(p));
+                if on_quay(p) {
+                    px[y * w + x] = if landmark() { LANDMARK } else { QUAY };
+                    continue;
+                }
                 let inside = (-ROAD_HALF..=GRID as f32 * BLOCK + ROAD_HALF).contains(&p.x)
                     && (-ROAD_HALF..=GRID as f32 * BLOCK + ROAD_HALF).contains(&p.y);
                 if !inside {
@@ -67,6 +84,8 @@ impl BaseMap {
                     [58, 62, 80, 255]
                 } else if curb(p.x) || curb(p.y) {
                     [40, 42, 56, 255]
+                } else if landmark() {
+                    LANDMARK
                 } else if city.0.buildings.iter().any(|b| b.rect.contains(p)) {
                     [30, 33, 50, 255]
                 } else {
@@ -74,11 +93,11 @@ impl BaseMap {
                 };
             }
         }
-        Self { w, h: w, px }
+        Self { origin, w, h, px }
     }
 
     fn sample(&self, world: Vec2) -> Rgba {
-        let p = (world + Vec2::splat(MARGIN)) / BASE_SCALE;
+        let p = (world - self.origin) / BASE_SCALE;
         let (x, y) = (p.x.floor() as isize, p.y.floor() as isize);
         if x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h {
             return [14, 15, 24, 255];
@@ -241,6 +260,20 @@ mod tests {
         let from = Vec2::new(2.0 * BLOCK, 300.0);
         let to = Vec2::new(2.0 * BLOCK, 700.0);
         assert!((route_length(&gps_route(from, to)) - 400.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_base_map_shows_the_water_quay_and_landmarks() {
+        use crate::city::layout::{CityLayout, QUAY_EDGE};
+        let city = City(CityLayout::generate(crate::city::CITY_SEED));
+        let map = BaseMap::draw(&city);
+        assert_eq!(map.sample(Vec2::new(700.0, QUAY_EDGE - 100.0)), WATER);
+        assert_eq!(map.sample(Vec2::new(700.0, FAR_BANK + 4.0)), WATER, "the whole width of the Cut");
+        assert_eq!(map.sample(Vec2::new(700.0, QUAY_EDGE + 4.0)), QUAY);
+        for landmark in &city.0.landmarks {
+            assert_eq!(map.sample(landmark.rect.center()), LANDMARK, "{:?}", landmark.kind);
+        }
+        assert_ne!(map.sample(Vec2::new(2.0 * BLOCK, 2.5 * BLOCK)), WATER, "a road");
     }
 
     #[test]

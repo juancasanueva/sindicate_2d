@@ -14,7 +14,7 @@ use self::explosives::ExplosiveArt;
 use self::weapons::{Arsenal, Weapon, pellet_dirs};
 use crate::audio::{Sfx, Sound};
 use crate::camera::MainCamera;
-use crate::city::{City, Walls};
+use crate::city::{City, FootWalls, Walls};
 use crate::crime::{Heat, Offense};
 use crate::game::{GameRng, GameSet, dt};
 use crate::hud::Toast;
@@ -356,7 +356,7 @@ type Body<'a> = (Entity, &'a mut Knocked, &'a mut WorldPos, &'a mut Heading, &'a
 fn tumble(
     mut commands: Commands,
     time: Res<Time>,
-    walls: Res<Walls>,
+    walls: Res<FootWalls>,
     art: Res<ExplosiveArt>,
     mut bodies: Query<Body>,
     mut shadows: Query<&mut WorldPos, (With<explosives::Marker>, Without<Knocked>)>,
@@ -503,11 +503,11 @@ fn recover(
     mut heat: ResMut<Heat>,
     mut wallet: ResMut<Wallet>,
     mut toast: ResMut<Toast>,
-    player: Single<(&mut Health, &mut WorldPos, &mut DynamicStack), With<Player>>,
+    player: Single<(Entity, &mut Health, &mut WorldPos, &mut DynamicStack), With<Player>>,
     officers: Query<Entity, With<Officer>>,
 ) {
     let Some(left) = downed.0.as_mut() else { return };
-    let (mut health, mut pos, mut stack) = player.into_inner();
+    let (entity, mut health, mut pos, mut stack) = player.into_inner();
     stack.frame = DOWN_FRAME;
     *left -= dt(&time);
     if *left > 0.0 {
@@ -518,6 +518,8 @@ fn recover(
     heat.level = 0.0;
     pos.0 = city.0.player_start;
     stack.frame = 0;
+    // Gone down in the water: they wake up dry.
+    commands.entity(entity).remove::<crate::player::Swimming>();
     let (cash, bill) = after_clinic(wallet.cash);
     wallet.cash = cash;
     toast.show(format!("Patched up at the clinic  -${bill}"));

@@ -6,7 +6,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
-use crate::city::layout::{BLOCK, CityLayout, ROAD_HALF, SIDEWALK, city_size, nearest_line};
+use crate::city::layout::{BLOCK, CityLayout, EDGE, FAR_BANK, QUAY_EDGE, ROAD_HALF, SIDEWALK, city_size, nearest_line, on_quay, shows_water};
 use crate::projection::{PPU, SQUASH, from_screen, to_camera, to_screen};
 use crate::util::par::par_map;
 use crate::stacking::raster::StackImage;
@@ -79,12 +79,19 @@ fn tint(c: [u8; 3], delta: i32) -> Rgba {
 /// Margin of ground drawn around the city, in world units.
 pub const GROUND_MARGIN: f32 = 140.0;
 
+/// The world area the ground image covers: the city with a margin, and to
+/// the south the quay, the Cut and its far bank.
+pub fn ground_area() -> Rect {
+    let size = city_size();
+    Rect::new(-GROUND_MARGIN, FAR_BANK - GROUND_MARGIN, size + GROUND_MARGIN, size + GROUND_MARGIN)
+}
+
 /// The whole city floor, drawn in screen space (already squashed).
 /// Returns the canvas and the screen position of its bottom-left corner.
 pub fn ground(_layout: &CityLayout) -> (Canvas, Vec2) {
     let size = city_size();
-    let (lo, hi) = (-GROUND_MARGIN, size + GROUND_MARGIN);
-    let corners = [Vec2::new(lo, lo), Vec2::new(hi, lo), Vec2::new(lo, hi), Vec2::new(hi, hi)].map(to_screen);
+    let area = ground_area();
+    let corners = [area.min, Vec2::new(area.max.x, area.min.y), Vec2::new(area.min.x, area.max.y), area.max].map(to_screen);
     let min = corners.iter().copied().reduce(Vec2::min).unwrap();
     let max = corners.iter().copied().reduce(Vec2::max).unwrap();
     let (width, height) = ((max.x - min.x) as usize, (max.y - min.y) as usize);
@@ -104,6 +111,9 @@ pub fn ground(_layout: &CityLayout) -> (Canvas, Vec2) {
             let world = from_screen(Vec2::new(min.x + col as f32 + 0.5, screen_y));
             let (wx, wy) = (world.x, world.y);
             let grain = ((hash(col as i32, row as i32, 7) - 0.5) * 6.0) as i32;
+            if wy < -ROAD_HALF {
+                return harbour(world, col, row, grain);
+            }
             let inside = (-ROAD_HALF..=size + ROAD_HALF).contains(&wx) && (-ROAD_HALF..=size + ROAD_HALF).contains(&wy);
             if !inside {
                 return tint(VOID, grain);
@@ -144,6 +154,65 @@ pub fn ground(_layout: &CityLayout) -> (Canvas, Vec2) {
 
 const PUDDLE_LEVEL: f32 = 0.7;
 
+/// Height of the quay wall's face as the camera sees it, in world units south of the edge.
+const QUAY_FACE: f32 = 4.0;
+
+/// The ground south of the city's southern road: the concrete quay with its
+/// crane rails and painted edge, the stone face of the quay wall, the dark
+/// rippling water of the Cut, and the far bank.
+fn harbour(world: Vec2, col: usize, row: usize, grain: i32) -> Rgba {
+    const CONCRETE: [u8; 3] = [62, 64, 72];
+    const RAIL: [u8; 3] = [34, 36, 44];
+    const EDGE_PAINT: [u8; 3] = [168, 138, 56];
+    const FACE: [u8; 3] = [40, 40, 48];
+    const DEEP: [u8; 3] = [9, 14, 27];
+    const SWELL: [u8; 3] = [18, 28, 48];
+    const GLINT: [u8; 3] = [46, 62, 96];
+    const BANK: [u8; 3] = [26, 27, 34];
+    const VOID: [u8; 3] = [16, 17, 26];
+    let (wx, wy) = (world.x, world.y);
+    if on_quay(world) {
+        // The cranes' rails run the length of the quay under their legs.
+        let rail = (wy - QUAY_EDGE - 9.0).abs() < 0.8 || (wy - QUAY_EDGE - 33.0).abs() < 0.8;
+        let seam = wx.rem_euclid(14.0) < 0.8 || (wy - QUAY_EDGE).rem_euclid(12.0) < 0.8;
+        return if wy < QUAY_EDGE + 1.6 {
+            tint(EDGE_PAINT, grain)
+        } else if rail {
+            tint(RAIL, grain)
+        } else if seam {
+            tint(CONCRETE, grain - 9)
+        } else {
+            tint(CONCRETE, grain + ((noise(wx, wy, 30.0, 5) - 0.5) * 12.0) as i32)
+        };
+    }
+    if shows_water(world) {
+        let inside = (-EDGE..=city_size() + EDGE).contains(&wx);
+        if inside && wy > QUAY_EDGE - QUAY_FACE {
+            // The quay wall's face, wet stone with streaks.
+            let streak = (hash(wx as i32, 0, 13) - 0.5) * 14.0;
+            return tint(FACE, grain + streak as i32 - ((QUAY_EDGE - wy) * 2.0) as i32);
+        }
+        // Long ripples, flattened along the screen, darker in the quay's shadow.
+        let swell = noise(col as f32 / 7.0, row as f32, 4.0, 21) * 0.65 + noise(wx, wy, 60.0, 22) * 0.35;
+        let shadow = if inside { (1.0 - (QUAY_EDGE - QUAY_FACE - wy) / 10.0).clamp(0.0, 1.0) } else { 0.0 };
+        let base = if swell > 0.74 {
+            if hash(col as i32, row as i32, 23) > 0.7 { GLINT } else { SWELL }
+        } else if swell > 0.6 {
+            SWELL
+        } else {
+            DEEP
+        };
+        return tint(base, grain / 2 - (shadow * 6.0) as i32);
+    }
+    if wy <= FAR_BANK && wy > FAR_BANK - 3.0 {
+        return tint(EDGE_PAINT, grain - 40);
+    }
+    if wy <= FAR_BANK {
+        return tint(BANK, grain + ((noise(wx, wy, 24.0, 6) - 0.5) * 8.0) as i32);
+    }
+    tint(VOID, grain)
+}
+
 /// Standing water on the roads: puddles are where this passes `PUDDLE_LEVEL`.
 fn puddle(wx: f32, wy: f32) -> f32 {
     noise(wx, wy, 26.0, 11) * 0.7 + noise(wx, wy, 9.0, 12) * 0.3
@@ -152,6 +221,14 @@ fn puddle(wx: f32, wy: f32) -> f32 {
 /// How well the ground at a world point mirrors things: puddles fully, the
 /// wet road and sidewalks partly, the ground inside blocks not at all.
 pub fn wetness(world: Vec2) -> f32 {
+    if shows_water(world) {
+        // The quay wall's face is stone, not water.
+        let face = (-EDGE..=city_size() + EDGE).contains(&world.x) && world.y > QUAY_EDGE - QUAY_FACE;
+        return if face { 0.0 } else { 1.0 };
+    }
+    if on_quay(world) {
+        return 0.25;
+    }
     let size = city_size();
     let inside = |c: f32| (-ROAD_HALF..=size + ROAD_HALF).contains(&c);
     if !inside(world.x) || !inside(world.y) {
@@ -531,13 +608,33 @@ mod tests {
     #[test]
     fn ground_covers_the_city_with_margin() {
         let (canvas, corner) = ground(&CityLayout::generate(1));
-        // Each city corner, plus margin, lands inside the canvas.
-        let span = city_size() + 2.0 * GROUND_MARGIN;
-        assert!((canvas.w as f32 - span * std::f32::consts::SQRT_2 * PPU).abs() <= 2.0);
-        for c in [Vec2::ZERO, Vec2::splat(city_size()), Vec2::new(0.0, city_size()), Vec2::new(city_size(), 0.0)] {
+        // Each city corner, plus margin, and the far bank of the Cut land inside the canvas.
+        let area = ground_area();
+        let span = area.width() + area.height();
+        assert!((canvas.w as f32 - span * std::f32::consts::FRAC_1_SQRT_2 * PPU).abs() <= 2.0);
+        let far = Vec2::new(city_size() / 2.0, FAR_BANK - 20.0);
+        for c in [Vec2::ZERO, Vec2::splat(city_size()), Vec2::new(0.0, city_size()), Vec2::new(city_size(), 0.0), far] {
             let s = to_screen(c) - corner;
             assert!(s.x >= 0.0 && s.y >= 0.0 && s.x < canvas.w as f32 && s.y < canvas.h as f32, "{c} outside");
         }
+        // The water is darker and bluer than the quay next to it.
+        let pixel = |world: Vec2| {
+            let s = to_screen(world) - corner;
+            canvas.px[(canvas.h - 1 - s.y as usize) * canvas.w + s.x as usize]
+        };
+        let (water, quay) = (pixel(Vec2::new(600.0, QUAY_EDGE - 60.0)), pixel(Vec2::new(600.0, QUAY_EDGE + 20.0)));
+        let light = |p: Rgba| p[0] as u32 + p[1] as u32 + p[2] as u32;
+        assert!(light(water) < light(quay), "{water:?} vs {quay:?}");
+        assert!(water[2] > water[0], "water is blue: {water:?}");
+    }
+
+    #[test]
+    fn the_cut_mirrors_fully_and_the_quay_like_a_sidewalk() {
+        let water = Vec2::new(500.0, QUAY_EDGE - 40.0);
+        assert_eq!(wetness(water), 1.0, "rain rings the water and lights mirror in it");
+        assert_eq!(wetness(Vec2::new(500.0, QUAY_EDGE + 20.0)), 0.25);
+        assert_eq!(wetness(Vec2::new(500.0, QUAY_EDGE - 1.0)), 0.0, "the quay wall's face");
+        assert_eq!(wetness(Vec2::new(500.0, FAR_BANK - 10.0)), 0.0);
     }
 
     #[test]
