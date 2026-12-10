@@ -25,6 +25,8 @@
 //!   the Cut (logged: the splash, the player thrown out, the swim to the quay, the car going under).
 //! - `SINDICATE_DEMO=tour` stands the player at each district and landmark in turn (logged);
 //!   `SINDICATE_SPOT=glasshill|kettle|lantern|docks|cranes|mast|hall|tower|cut` stays at one, for captures.
+//! - `SINDICATE_DEMO=map` raises the heat (so police are out), then presses M to open the full-screen map (logged).
+//! - `SINDICATE_DEMO=cheats` types each cheat code in turn and logs what it did.
 
 use bevy::camera::RenderTarget;
 use bevy::prelude::*;
@@ -90,6 +92,12 @@ impl Plugin for DebugPlugin {
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("drive") {
             app.add_systems(Update, demo_drive.before(GameSet::Input));
         }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("map") {
+            app.add_systems(Update, demo_map.before(GameSet::Input));
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("cheats") {
+            app.add_systems(Update, demo_cheats.before(GameSet::Input));
+        }
     }
 }
 
@@ -153,6 +161,110 @@ fn demo_drive(
             keys.press(KeyCode::KeyA);
         }
     }
+}
+
+/// Raises the heat so cruisers come out, then presses M once to open the map.
+#[allow(clippy::too_many_arguments)]
+fn demo_map(
+    time: Res<Time>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut step: Local<u32>,
+    mut dialogue: ResMut<crate::story::Dialogue>,
+    mut heat: ResMut<crate::crime::Heat>,
+    map: Res<crate::hud::map::CityMap>,
+    waypoint: Res<crate::jobs::Waypoint>,
+    player: Single<(&WorldPos, &mut crate::stacking::render::Heading), With<Player>>,
+    police: Query<(), With<crate::vehicle::PoliceDriver>>,
+) {
+    let (pos, mut heading) = player.into_inner();
+    let now = time.elapsed_secs();
+    keys.release(KeyCode::KeyM);
+    while dialogue.line().is_some() {
+        dialogue.advance();
+    }
+    match *step {
+        0 if now > 0.3 => {
+            heat.level = 2.5;
+            *step = 1;
+        }
+        1 if now > 2.5 => {
+            // Facing east: the map arrow must point right.
+            heading.0 = 0.0;
+            keys.press(KeyCode::KeyM);
+            *step = 2;
+        }
+        2 => {
+            info!("map demo t={now:.1}: map open {}, player at {:.0} facing east, police {}, GPS target {:?}", map.open, pos.0, police.iter().count(), waypoint.0);
+            *step = 3;
+        }
+        _ => {}
+    }
+}
+
+/// Types every cheat code in turn (as keyboard text, the way a player would),
+/// logging the state before and after each.
+#[allow(clippy::too_many_arguments)]
+fn demo_cheats(
+    time: Res<Time>,
+    mut step: Local<usize>,
+    mut typing: MessageWriter<bevy::input::keyboard::KeyboardInput>,
+    window: Single<Entity, With<Window>>,
+    mut dialogue: ResMut<crate::story::Dialogue>,
+    mut heat: ResMut<crate::crime::Heat>,
+    wallet: Res<crate::jobs::Wallet>,
+    player: Single<(&WorldPos, &mut crate::combat::Health, &crate::combat::weapons::Arsenal), With<Player>>,
+    cars: Query<(&Car, Has<crate::vehicle::damage::Burning>)>,
+) {
+    use bevy::input::ButtonState;
+    use bevy::input::keyboard::{Key, KeyboardInput, NativeKeyCode};
+    use crate::cheats::{Cheat, TORCH_RADIUS};
+    use crate::combat::weapons::Weapon;
+
+    let now = time.elapsed_secs();
+    while dialogue.line().is_some() {
+        dialogue.advance();
+    }
+    let (pos, mut health, arsenal) = player.into_inner();
+    let state = |health: &crate::combat::Health, heat: &crate::crime::Heat| {
+        let ammo: Vec<String> = Weapon::ALL.iter().map(|w| format!("{} {:?}", w.spec().name, arsenal.ammo(*w))).collect();
+        let near = cars.iter().filter(|(c, _)| c.state.pos.distance(pos.0) <= TORCH_RADIUS);
+        let (count, burning) = near.fold((0, 0), |(n, b), (c, burn)| (n + 1, b + usize::from(burn || c.health <= 0.0)));
+        format!("hp {:.0} armour {:.0}, heat {:.1}, cash ${}, cars near {count} (on fire {burning}), ammo [{}]", health.hp, health.armour, heat.level, wallet.cash, ammo.join(", "))
+    };
+    if *step == 0 {
+        if now < 0.5 {
+            return;
+        }
+        health.hurt(70.0);
+        heat.level = 3.0;
+        info!("cheats demo t={now:.1}: before: {}", state(&health, &heat));
+        *step = 1;
+        return;
+    }
+    // One code a second, typed at k/2 + 1 s; its effect logged half a second later.
+    let k = *step - 1;
+    if k >= 2 * Cheat::ALL.len() || now < 1.0 + k as f32 * 0.5 {
+        return;
+    }
+    let cheat = Cheat::ALL[k / 2];
+    if k.is_multiple_of(2) {
+        for c in cheat.code().chars() {
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                typing.write(KeyboardInput {
+                    key_code: KeyCode::Unidentified(NativeKeyCode::Unidentified),
+                    logical_key: Key::Character(c.to_string().into()),
+                    state,
+                    text: (state == ButtonState::Pressed).then(|| c.to_string().into()),
+                    repeat: false,
+                    window: *window,
+                });
+            }
+        }
+        info!("cheats demo t={now:.1}: typed {}", cheat.code());
+    } else {
+        info!("cheats demo t={now:.1}: after {}: {}", cheat.code(), state(&health, &heat));
+    }
+    *step += 1;
 }
 
 /// Where the harbour demo drives off the quay: between two bollards.

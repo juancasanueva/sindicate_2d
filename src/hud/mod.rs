@@ -1,11 +1,14 @@
 //! Screen-space HUD: a status panel (cash, health, heat), a job box, the
-//! minimap with GPS distance, and short messages.
+//! minimap with GPS distance and the radio station, short messages, and the
+//! full-screen map (M).
 
+pub mod map;
 pub mod minimap;
 
 use bevy::prelude::*;
 
 use self::minimap::{METRES_PER_UNIT, Minimap, gps_route, route_length};
+use crate::audio::radio::Radio;
 use crate::combat::weapons::Arsenal;
 use crate::combat::{Health, MAX_ARMOUR, PLAYER_HP};
 use crate::crime::{Heat, MAX_HEAT};
@@ -22,6 +25,7 @@ impl Plugin for HudPlugin {
         app.init_resource::<Toast>()
             .init_resource::<Objective>()
             .init_resource::<JobHud>()
+            .add_plugins(map::MapPlugin)
             .add_systems(Startup, (minimap::setup, spawn_hud).chain())
             .add_systems(Update, (update_hud, minimap::redraw).in_set(GameSet::Present));
     }
@@ -107,6 +111,7 @@ enum HudText {
     Objective,
     Progress,
     Gps,
+    Radio,
     Toast,
     Meter,
 }
@@ -206,7 +211,7 @@ fn spawn_hud(mut commands: Commands, minimap: Res<Minimap>) {
         job.spawn((label("", 12.0, DIM), HudText::Progress));
     });
     commands.spawn((
-        label("WASD move/drive   Shift jog   E enter/exit/talk   LMB shoot/throw   Q weapon   Space handbrake/next line   Wheel zoom", 12.0, DIM),
+        label("WASD move/drive   Shift jog   E enter/exit/talk   LMB shoot/throw   Q weapon   Space handbrake/next line   Wheel zoom   M map   N radio", 12.0, DIM),
         absolute(Some(18.0), None, None, Some(12.0)),
     ));
 
@@ -232,6 +237,7 @@ fn spawn_hud(mut commands: Commands, minimap: Res<Minimap>) {
             BorderColor::all(EDGE),
         ));
         corner.spawn((label("", 14.0, AMBER), HudText::Gps));
+        corner.spawn((label("", 12.0, COLD), HudText::Radio));
     });
 
     commands.spawn((
@@ -246,9 +252,9 @@ fn update_hud(
     (wallet, story): (Res<Wallet>, Res<Story>),
     heat: Res<Heat>,
     (objective, job): (Res<Objective>, Res<JobHud>),
-    waypoint: Res<Waypoint>,
+    (waypoint, radio): (Res<Waypoint>, Res<Radio>),
     mut toast: ResMut<Toast>,
-    player: Single<(&WorldPos, &Health, &Arsenal), With<Player>>,
+    player: Single<(&WorldPos, &Health, &Arsenal, &Player)>,
     mut texts: Query<(&HudText, &mut Text, &mut TextColor)>,
     mut meter: Single<&mut Visibility, With<MeterPanel>>,
     mut fill: Single<&mut Node, (With<HealthFill>, Without<ArmourFill>)>,
@@ -256,7 +262,7 @@ fn update_hud(
     mut pips: Query<(&HeatPip, &mut BackgroundColor)>,
 ) {
     toast.ttl -= dt(&time);
-    let (pos, health, arsenal) = player.into_inner();
+    let (pos, health, arsenal, driver) = player.into_inner();
     let (weapon, ammo) = arsenal.current();
     let gps = waypoint.0.map(|target| route_length(&gps_route(pos.0, target)) * METRES_PER_UNIT);
     **meter = if job.meter.is_some() { Visibility::Inherited } else { Visibility::Hidden };
@@ -274,6 +280,7 @@ fn update_hud(
             HudText::Objective => objective.0.clone(),
             HudText::Progress => story.progress(&wallet),
             HudText::Gps => gps.map_or(String::new(), |m| format!("GPS  {:.0} m", (m / 10.0).round() * 10.0)),
+            HudText::Radio => radio.playing(driver.driving.is_some()).map_or(String::new(), |_| format!("RADIO  {}", radio.label())),
             HudText::Toast => if toast.ttl > 0.0 { toast.text.clone() } else { String::new() },
         };
         if text.0 != content {

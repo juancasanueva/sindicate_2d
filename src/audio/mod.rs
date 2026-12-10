@@ -1,6 +1,7 @@
 //! Game audio: synthesized one-shots played where things happen, plus rain,
-//! siren and helicopter rotor loops.
+//! siren and helicopter rotor loops, and the car radio.
 
+pub mod radio;
 pub mod synth;
 
 use bevy::audio::Volume;
@@ -23,6 +24,7 @@ impl Plugin for SoundPlugin {
         app.init_resource::<Sounds>()
             .add_message::<Sfx>()
             .add_systems(Startup, start_loops)
+            .add_plugins(radio::RadioPlugin)
             .add_systems(Update, (play_sfx, siren_volume, rotor_volume).in_set(GameSet::Present));
     }
 }

@@ -41,6 +41,8 @@ pub struct WeaponSpec {
 }
 
 impl Weapon {
+    pub const ALL: [Weapon; 5] = [Weapon::Pistol, Weapon::Smg, Weapon::Shotgun, Weapon::Rocket, Weapon::Grenade];
+
     pub fn spec(self) -> WeaponSpec {
         match self {
             Weapon::Pistol => WeaponSpec { name: "PISTOL", interval: 0.28, damage: 34.0, pellets: 1, spread: 0.02, range: 230.0, max_ammo: 120 },
@@ -70,6 +72,11 @@ impl Arsenal {
     /// The weapon in hand and its ammo.
     pub fn current(&self) -> (Weapon, u32) {
         self.slots[self.current]
+    }
+
+    /// Ammo carried for `weapon`, or `None` if it isn't carried.
+    pub fn ammo(&self, weapon: Weapon) -> Option<u32> {
+        self.slots.iter().find(|(w, _)| *w == weapon).map(|(_, ammo)| *ammo)
     }
 
     /// Switches to the next weapon carried.

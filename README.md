@@ -18,6 +18,8 @@ cargo run
 | Q | Switch to the next weapon carried |
 | Space | Handbrake (drift); next line of dialogue |
 | Mouse wheel | Zoom (integer steps, 1x to 3x) |
+| M | Full-screen city map (M or Esc closes it) |
+| N | Next radio station, then off |
 
 Heat rises when you steal cars, crash into them, shoot, or knock people down. Police are dispatched per star. Stay out of their sight to cool down, and stay fast or they will box you in and bust you. From two stars up, officers get out of their cruisers and shoot back. At four stars they park two cruisers across the road ahead of you (ram through or turn off), and at five a helicopter arrives: its searchlight chases you, slower than a fast car but faster than you can run, and while you are in the light the heat can't cool. Both are called off when the heat drops below three stars. If your health runs out you wake up at the clinic, minus part of your cash. Vera only takes a car when you have no heat. Gunfights with the Glass Saints draw no heat while they are around (nobody calls the police on a gang fight).
 
@@ -35,7 +37,30 @@ Contacts glow at their corners and show on the minimap; their marker pulses whil
 
 A job fails on its own condition (the clock runs out, the bomb goes off, the courier escapes, you leave the corner) or when you go down or get busted during it: nothing is paid, its things are cleared away, and the contact gives you the same job again when you talk to them. Payouts go to the debt first; clearing the debt plays Vera's ending lines but skips none of the remaining jobs.
 
-The streets are alive: traffic stops at signals, queues, and honks when you block it; pedestrians walk the sidewalks and run from carjackings, crashes and gunfire. The HUD shows cash, health and heat (top left), the current job (bottom left), and a minimap turned like the camera with a GPS route and distance (bottom right). All sounds (horn, siren, helicopter rotor, rain, gunshots, crashes, explosions, rocket launches) are synthesized at startup.
+## Map, radio and cheats
+
+**M** opens a map of the whole city, north up (the streets run straight on it, unlike the turned camera). It shows the four districts in their own tints with their names, the landmarks, the Cut, the contacts in their colors with their names, the weapon caches (dim while empty), police cars, the current job target with the GPS route to it, and you as an arrow; a legend sits beside it. The game keeps running while it is open. M or Esc closes it.
+
+**N** tunes the car radio to the next station, then off, then round again. It plays only in a car (on foot it is silent, and keeps the station for the next car); a change fades the old station out and the new one in from the top. All four stations are synthesized at startup as seamless loops:
+
+| Station | Sound |
+| --- | --- |
+| NEON DRIFT 88.4 | Synthwave: four on the floor, a pulsing octave bass, a plucked arpeggio over pads |
+| SLOW STEAM 93.1 | Lo-fi: a lazy swung beat, electric piano sevenths, vinyl crackle |
+| BLUE HOUR 101.7 | Noir jazz: walking upright bass, ride and brushes, minor comping, a vibraphone line |
+| RADIO UNDERTOW 87.9 | Teo's pirate station: a half-time dub break, gritty sub bass, echoing stabs, a call-sign beep and static |
+
+**Cheats**: type a word anywhere in the game (case doesn't matter; a space, digit or other character starts the word over). The letters still do what they do while you type, so the radio may change station on the way.
+
+| Word | Effect |
+| --- | --- |
+| IRONRAIN | Every weapon, rockets and grenades included, at full ammo |
+| STITCHES | Full health and armour |
+| COLDCASE | No heat: the police forget you |
+| TORCHSONG | Every car near you (not yours) catches fire |
+| DEEPPOCKETS | +$10,000 |
+
+The streets are alive: traffic stops at signals, queues, and honks when you block it; pedestrians walk the sidewalks and run from carjackings, crashes and gunfire. The HUD shows cash, health and heat (top left), the current job (bottom left), and a minimap turned like the camera with a GPS route and distance, and the station playing (bottom right). All sounds (horn, siren, helicopter rotor, rain, gunshots, crashes, explosions, rocket launches) are synthesized at startup.
 
 ## The city
 
@@ -74,18 +99,19 @@ The camera is turned 45 degrees, so streets run diagonally. A world point is rot
 | `src/vehicle/` | Arcade physics (`physics.rs`), traffic, stop lines and police driving (`ai.rs`), car systems, cars sinking in the Cut (`water.rs`) |
 | `src/street.rs` | Pedestrians on sidewalk loops, panic |
 | `src/combat/` | Hitscan (`ray.rs`), shooting, knockdowns and thrown bodies, health, officers on foot (`police.rs`), weapons, pickups and caches (`weapons.rs`), rockets and grenades (`explosives.rs`) |
-| `src/audio/` | Sound synthesis to WAV (`synth.rs`) and playback |
+| `src/audio/` | Sound and radio-music synthesis to WAV (`synth.rs`), playback, the car radio (`radio.rs`) |
 | `src/player.rs`, `src/crime.rs`, `src/jobs.rs` | On foot (E: enter a car or talk), swimming back to the quay, heat, police and roadblocks, car deliveries to Vera and the GPS waypoint |
 | `src/story.rs` | Contacts, their job chains and lines, the debt, the dialogue box |
 | `src/missions/` | Jobs with their own rules: contacts at their corners (`contacts.rs`), `chase.rs`, `getaway.rs`, `defend.rs`, `bomb.rs`; each a tested state machine plus its systems. `mod.rs` holds the stage under way, the finale's stages, payment, failure and cleanup |
 | `src/heli.rs` | The five-star helicopter, its shadow and its searchlight |
-| `src/weather.rs`, `src/camera.rs`, `src/hud/` | Rain and glints on the water, follow camera with bloom and grading, HUD and minimap |
+| `src/weather.rs`, `src/camera.rs`, `src/hud/` | Rain and glints on the water, follow camera with bloom and grading, HUD, minimap and the full-screen map (`map.rs`) |
+| `src/cheats.rs` | Typed cheat codes: the rolling buffer, the words and their effects |
 | `src/debug.rs` | Scripted checks (below) |
 
 ## Checks
 
 ```sh
-cargo test       # stacking, physics, AI routing and stop lines, layout, districts, landmarks, water, sinking and swimming, projection, hitscan, sound, GPS, roadblocks, searchlight, rockets, grenades, caches, thrown bodies, contacts and job chains, every job's state machine
+cargo test       # stacking, physics, AI routing and stop lines, layout, districts, landmarks, water, sinking and swimming, projection, hitscan, sound, radio loops, GPS, the map, cheat codes, roadblocks, searchlight, rockets, grenades, caches, thrown bodies, contacts and job chains, every job's state machine
 cargo clippy --all-targets
 SINDICATE_SCREENSHOT=shot.png cargo run                         # renders offscreen, saves, quits
 SINDICATE_DEMO=drive SINDICATE_SHOT_AT=6 SINDICATE_SCREENSHOT=shot.png cargo run   # steal a car, drive in circles
@@ -105,4 +131,6 @@ SINDICATE_DEMO=boom SINDICATE_SHOT_AT=4.9 SINDICATE_SCREENSHOT=shot.png cargo ru
 SINDICATE_DEMO=harbour SINDICATE_SHOT_AT=3.3 SINDICATE_SCREENSHOT=shot.png cargo run   # drive off the quay: the car sinks, you swim back and climb out (logged)
 SINDICATE_DEMO=tour cargo run                                            # stands at each district and landmark in turn (logged)
 SINDICATE_DEMO=tour SINDICATE_SPOT=cranes SINDICATE_SHOT_AT=3 SINDICATE_SCREENSHOT=shot.png cargo run   # one spot: glasshill|kettle|lantern|docks|cranes|mast|hall|tower|cut
+SINDICATE_DEMO=map SINDICATE_SHOT_AT=4 SINDICATE_SCREENSHOT=shot.png cargo run     # police out, then M: the full-screen map (logged)
+SINDICATE_DEMO=cheats SINDICATE_SHOT_AT=6 SINDICATE_SCREENSHOT=shot.png cargo run  # types every cheat word, logs health, heat, cash, ammo and burning cars after each
 ```

@@ -69,6 +69,7 @@ impl Plugin for GamePlugin {
                 crate::story::StoryPlugin,
                 HeliPlugin,
                 crate::missions::MissionsPlugin,
+                crate::cheats::CheatsPlugin,
             ))
             .add_systems(
                 Update,

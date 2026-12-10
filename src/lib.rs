@@ -3,6 +3,7 @@
 pub mod art;
 pub mod audio;
 pub mod camera;
+pub mod cheats;
 pub mod city;
 pub mod combat;
 pub mod crime;

@@ -42,12 +42,23 @@ pub struct Minimap {
     base: BaseMap,
 }
 
-const WATER: Rgba = [22, 44, 78, 255];
+impl Minimap {
+    /// The whole city drawn once (the full-screen map is made from it too).
+    pub fn base(&self) -> &BaseMap {
+        &self.base
+    }
+}
+
+pub const WATER: Rgba = [22, 44, 78, 255];
 const QUAY: Rgba = [50, 52, 62, 255];
-const LANDMARK: Rgba = [64, 54, 78, 255];
+pub const LANDMARK: Rgba = [64, 54, 78, 255];
+/// A building's footprint.
+pub const BUILDING: Rgba = [30, 33, 50, 255];
+/// Open ground inside a block (parking, yards).
+pub const LOT: Rgba = [24, 26, 38, 255];
 
 /// The whole city drawn once, top-down and axis-aligned, with the Cut to the south.
-struct BaseMap {
+pub struct BaseMap {
     /// World point of pixel (0, 0).
     origin: Vec2,
     w: usize,
@@ -87,16 +98,39 @@ impl BaseMap {
                 } else if landmark() {
                     LANDMARK
                 } else if city.0.buildings.iter().any(|b| b.rect.contains(p)) {
-                    [30, 33, 50, 255]
+                    BUILDING
                 } else {
-                    [24, 26, 38, 255]
+                    LOT
                 };
             }
         }
         Self { origin, w, h, px }
     }
 
-    fn sample(&self, world: Vec2) -> Rgba {
+    /// The world area it covers.
+    pub fn bounds(&self) -> Rect {
+        Rect::from_corners(self.origin, self.origin + Vec2::new(self.w as f32, self.h as f32) * BASE_SCALE)
+    }
+
+    /// Width and height in pixels.
+    pub fn size(&self) -> UVec2 {
+        UVec2::new(self.w as u32, self.h as u32)
+    }
+
+    /// The map as RGBA bytes, north row first (image order), every pixel
+    /// passed through `paint` with the world point at its center.
+    pub fn north_up_rgba(&self, paint: impl Fn(Vec2, Rgba) -> Rgba) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.w * self.h * 4);
+        for y in (0..self.h).rev() {
+            for x in 0..self.w {
+                let world = self.origin + (Vec2::new(x as f32, y as f32) + 0.5) * BASE_SCALE;
+                out.extend_from_slice(&paint(world, self.px[y * self.w + x]));
+            }
+        }
+        out
+    }
+
+    pub fn sample(&self, world: Vec2) -> Rgba {
         let p = (world - self.origin) / BASE_SCALE;
         let (x, y) = (p.x.floor() as isize, p.y.floor() as isize);
         if x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h {
@@ -274,6 +308,24 @@ mod tests {
             assert_eq!(map.sample(landmark.rect.center()), LANDMARK, "{:?}", landmark.kind);
         }
         assert_ne!(map.sample(Vec2::new(2.0 * BLOCK, 2.5 * BLOCK)), WATER, "a road");
+    }
+
+    #[test]
+    fn the_north_up_copy_puts_the_water_at_the_bottom() {
+        use crate::city::layout::{CityLayout, QUAY_EDGE};
+        let city = City(CityLayout::generate(crate::city::CITY_SEED));
+        let map = BaseMap::draw(&city);
+        let size = map.size();
+        let rgba = map.north_up_rgba(|_, c| c);
+        assert_eq!(rgba.len(), (size.x * size.y * 4) as usize);
+        let pixel = |x: u32, y: u32| -> Rgba { rgba[((y * size.x + x) * 4) as usize..][..4].try_into().unwrap() };
+        // A point in the Cut: its row counted from the north edge.
+        let world = Vec2::new(700.0, QUAY_EDGE - 100.0);
+        let bounds = map.bounds();
+        let (x, y) = (((world.x - bounds.min.x) / BASE_SCALE) as u32, ((bounds.max.y - world.y) / BASE_SCALE) as u32);
+        assert_eq!(pixel(x, y), WATER);
+        assert!(y > size.y / 2, "the Cut is in the south half");
+        assert_eq!(map.sample(world), WATER);
     }
 
     #[test]
