@@ -634,6 +634,20 @@ fn show_dialogue(
 mod tests {
     use super::*;
 
+    #[test]
+    fn car_job_payouts_and_checks_are_unchanged() {
+        use crate::util::rng::Rng;
+        use crate::vehicle::CarKind;
+        assert_eq!(Job::Torch.payout(50.0, &mut Rng::new(3)), TORCH_PAY);
+        assert_eq!(Job::CopCar.payout(50.0, &mut Rng::new(3)), COP_CAR_PAY);
+        let any = Job::AnyCar.payout(100.0, &mut Rng::new(3));
+        assert!((400..460).contains(&any), "150 + 250 + 0..60, got {any}");
+        for job in [Job::Chase, Job::Getaway, Job::Defend, Job::SpeedBomb, Job::Finale] {
+            assert!(job.accepts(CarKind::Civilian, 100.0).is_err() && !job.delivers_car(), "{job:?}");
+        }
+        assert!(Job::AnyCar.accepts(CarKind::Civilian, 1.0).is_ok());
+    }
+
     fn texts(lines: &[Line]) -> Vec<&'static str> {
         lines.iter().map(|(_, line)| *line).collect()
     }
