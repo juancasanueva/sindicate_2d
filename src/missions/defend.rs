@@ -18,7 +18,7 @@ use crate::vehicle::ai::seek;
 use crate::city::Walls;
 use crate::city::layout::{BLOCK, Dir, lane_point, nearest_line};
 use crate::vehicle::physics::{CarInput, circle_vs_rect};
-use crate::vehicle::{BeamImage, Car, CarArt, CarKind, spawn_car};
+use crate::vehicle::{BeamImage, Car, CarArt, CarKind, PlayerDriven, spawn_car};
 
 /// Gang members in each wave (one car each).
 pub const WAVES: [usize; 3] = [2, 3, 4];
@@ -200,7 +200,7 @@ pub struct RivalDriver {
 type Standing = (With<Rival>, With<Officer>, Without<Knocked>);
 
 /// Drives straight down the road to the corner and pulls up by it.
-pub fn drive_rivals(time: Res<Time>, mut cars: Query<(&mut Car, &mut RivalDriver)>) {
+pub fn drive_rivals(time: Res<Time>, mut cars: Query<(&mut Car, &mut RivalDriver), Without<PlayerDriven>>) {
     for (mut car, mut driver) in &mut cars {
         driver.ttl -= dt(&time);
         // Blocked (by traffic, or the player's car): they get out where they are.

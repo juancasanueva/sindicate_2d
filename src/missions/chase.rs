@@ -14,7 +14,7 @@ use crate::stacking::render::{WorldPos, static_sprite};
 use crate::vehicle::ai::{Route, seek};
 use crate::vehicle::damage::Wrecked;
 use crate::vehicle::physics::CarInput;
-use crate::vehicle::{BeamImage, Car, CarArt, CarKind, spawn_car};
+use crate::vehicle::{BeamImage, Car, CarArt, CarKind, PlayerDriven, spawn_car};
 
 /// Below this health the courier's car gives up.
 pub const DISABLED_BELOW: f32 = 45.0;
@@ -129,7 +129,7 @@ pub fn bag_spot(car: Vec2, forward: Vec2, walls: &[Rect]) -> Vec2 {
 }
 
 /// Waits with the engine running; once spooked, races along the road grid.
-pub fn drive_courier(mut rng: ResMut<GameRng>, mut cars: Query<(&mut Car, &mut Courier)>) {
+pub fn drive_courier(mut rng: ResMut<GameRng>, mut cars: Query<(&mut Car, &mut Courier), Without<PlayerDriven>>) {
     for (mut car, mut courier) in &mut cars {
         if !courier.fleeing {
             car.input = CarInput { throttle: 0.0, steer: 0.0, handbrake: true };
@@ -219,6 +219,22 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_courier_car_the_player_drives_is_left_alone() {
+        use crate::city::layout::Dir;
+        use crate::vehicle::physics::{CarSpec, CarState};
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.insert_resource(GameRng(crate::util::rng::Rng::new(1)));
+        let pos = Vec2::new(10.0, 0.0);
+        let input = CarInput { throttle: 1.0, steer: -0.3, handbrake: false };
+        let car = Car { state: CarState::new(pos, 0.0), spec: CarSpec::CIVILIAN, input, health: 100.0, kind: CarKind::Civilian };
+        let courier = Courier { route: Route::new(Dir::East, 0, pos), fleeing: false };
+        let taken = world.spawn((car, courier, crate::vehicle::PlayerDriven)).id();
+        world.run_system_once(drive_courier).unwrap();
+        assert_eq!(world.entity(taken).get::<Car>().unwrap().input, input, "the player's steering wins");
+    }
 
     fn courier(x: f32, health: f32) -> Option<CourierView> {
         Some(CourierView { pos: Vec2::new(x, 0.0), health, wrecked: false })

@@ -17,7 +17,7 @@ use std::ops::Range;
 use bevy::prelude::*;
 
 use crate::city::layout::{BLOCK, Dir, GRID, ROAD_HALF, SIDEWALK, lane_point};
-use crate::combat::police::Officer;
+use crate::combat::police::{Officer, Rival};
 use crate::combat::{Downed, Knocked};
 use crate::crime::Busted;
 use crate::game::{GameRng, GameSet};
@@ -275,16 +275,23 @@ pub fn lane_spot(rng: &mut Rng, from: Vec2, range: Range<f32>) -> (Vec2, Dir, i3
     best
 }
 
-type Leftover = (Entity, &'static WorldPos, Has<Car>, Has<PlayerDriven>, (Has<Wrecked>, Has<Burning>, Has<Knocked>, Has<Officer>));
+type Leftover = (Entity, &'static WorldPos, Option<&'static mut Car>, Has<PlayerDriven>, (Has<Wrecked>, Has<Burning>, Has<Knocked>, Has<Officer>));
 
 /// Clears what a job left: the player's car and wrecks stay, other cars stay
 /// as parked cars when they are near (despawned when far), bodies stay down,
 /// gang members still standing run off, the rest goes.
-fn clear_job_things(commands: &mut Commands, player: Vec2, things: &Query<Leftover, With<JobThing>>) {
-    type Parts = (JobThing, MapMarker, chase::Courier, bomb::BombCar, defend::RivalDriver);
+/// Rival markers go too, so a gang member who survives no longer turns off
+/// heat for gunfire near them.
+fn clear_job_things(commands: &mut Commands, player: Vec2, things: &mut Query<Leftover, With<JobThing>>) {
+    type Parts = (JobThing, MapMarker, chase::Courier, bomb::BombCar, defend::RivalDriver, Rival);
     for (entity, pos, car, driven, (wrecked, burning, knocked, standing)) in things {
         let mut keep = commands.entity(entity);
-        if driven || wrecked || burning || knocked || (car && pos.0.distance(player) < 300.0) {
+        let near_car = car.as_ref().is_some_and(|_| pos.0.distance(player) < 300.0);
+        if driven || wrecked || burning || knocked || near_car {
+            // A car nobody drives any more must not keep its last input.
+            if let Some(mut car) = car.filter(|_| !driven) {
+                car.input = Default::default();
+            }
             keep.remove::<Parts>();
         } else if standing {
             let away = (pos.0 - player).normalize_or_zero();
@@ -307,7 +314,7 @@ fn resolve(
     downed: Res<Downed>,
     mut busted: MessageReader<Busted>,
     player: Single<&WorldPos, With<Player>>,
-    things: Query<Leftover, With<JobThing>>,
+    mut things: Query<Leftover, With<JobThing>>,
 ) {
     let busted = busted.read().count() > 0;
     if mission.job().is_some() {
@@ -319,7 +326,7 @@ fn resolve(
     }
     let job = mission.job();
     let Some(resolution) = mission.resolve() else { return };
-    clear_job_things(&mut commands, player.0, &things);
+    clear_job_things(&mut commands, player.0, &mut things);
     match resolution {
         Resolution::Next => {
             let line = mission.stage_line().unwrap_or_default();
@@ -356,6 +363,32 @@ fn present(mission: Res<Mission>, mut hud: ResMut<JobHud>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::combat::police::Rival;
+
+    fn moving_car(pos: Vec2) -> Car {
+        use crate::vehicle::physics::{CarInput, CarSpec, CarState};
+        let input = CarInput { throttle: 1.0, steer: 0.5, handbrake: false };
+        Car { state: CarState::new(pos, 0.0), spec: CarSpec::CIVILIAN, input, health: 100.0, kind: crate::vehicle::CarKind::Civilian }
+    }
+
+    #[test]
+    fn cleanup_strips_rival_and_parks_kept_cars() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let gang = world.spawn((JobThing, WorldPos(Vec2::new(50.0, 0.0)), Officer::new(50.0, 1.0), Rival)).id();
+        let car = world.spawn((JobThing, WorldPos(Vec2::new(80.0, 0.0)), moving_car(Vec2::new(80.0, 0.0)))).id();
+        world
+            .run_system_once(|mut commands: Commands, mut things: Query<Leftover, With<JobThing>>| {
+                clear_job_things(&mut commands, Vec2::ZERO, &mut things);
+            })
+            .unwrap();
+        assert!(!world.entity(gang).contains::<Rival>(), "a surviving gang member must stop muting heat");
+        assert!(!world.entity(gang).contains::<Officer>());
+        let kept = world.entity(car).get::<Car>().expect("a near job car stays parked");
+        assert_eq!(kept.input, Default::default(), "a parked car must not keep driving");
+        assert!(!world.entity(car).contains::<JobThing>());
+    }
 
     #[test]
     fn only_the_new_jobs_have_stages_and_the_finale_has_three() {
