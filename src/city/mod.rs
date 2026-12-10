@@ -3,6 +3,7 @@
 //! in chunks around the camera (`stream.rs`); parked cars kept around the
 //! player (`parked.rs`); the district banner shown on entering a district.
 
+pub mod island;
 pub mod layout;
 pub mod parked;
 pub mod stream;

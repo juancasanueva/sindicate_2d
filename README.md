@@ -77,6 +77,10 @@ Stepping off the road into another district shows its name top right for a few s
 
 The south edge of the city is the Cut, the harbour canal: a concrete quay with crane rails, bollards and lamps, then dark water with rain rings, glints and the lamps and cranes mirrored in it, and two moored barges. There is no wall along the quay. Drive off it and the car sinks: it slows hard, bobs, darkens and shrinks under the surface with bubbles, and is gone in under three seconds. You are thrown out and swim to the nearest point of the quay, where you climb out. On foot the water's edge is a wall; traffic, police and pedestrians never go into the water.
 
+### The island (planned)
+
+The city is set to grow into a fixed island of about 25×25 blocks with water all around; the game still runs on the city above until the switch. The generator is in place (`src/city/island.rs`, pure data and tested): a seeded coastline over the block grid (smoothed value noise over a falloff from the centre; no lakes, one-block spurs, inlets or channels), roads on every grid line that borders land so a shore road runs along the whole coast behind open quays, a sheltered harbour basin with a narrower entrance on the south coast for Cutwater Docks (cranes on its north quay, barges in it), and Saltgarden, a walled-garden islet that was once the quarantine station, off the east coast across two straight, railed bridges. Glasshill sits at the island's heart, Kettle Row to the west, Lantern Mile to the east; the landmarks, Vera's garage, Marta's and Teo's corners, signals (only at four-way crossings) and 21 weapon caches are placed by rules. `SINDICATE_DEMO=islandplan cargo run` writes its plan to `/tmp/island_plan.png`.
+
 ## How the sprite stacking works
 
 All art is procedural: voxel models (`src/art/models.rs`) are cut into **slice sheets**, one top-down layer per pixel of height (`src/stacking/sheet.rs`).
@@ -99,7 +103,7 @@ The camera is turned 45 degrees, so streets run diagonally. A world point is rot
 | --- | --- |
 | `src/stacking/` | Slice sheets, rasterizer, Bevy glue (`WorldPos`, `Heading`, `DynamicStack`) |
 | `src/art/` | Procedural voxel models and textures (ground, light pools, beams) |
-| `src/city/` | Seeded road grid, districts and their building rules, landmarks, the quay and the Cut, lamps, props, signals and their cycle, parking (`layout.rs` is pure data); chunk streaming of everything drawn (`stream.rs`), parked cars on every spot the camera can show (`parked.rs`), blinking warning lights, the district banner |
+| `src/city/` | Seeded road grid, districts and their building rules, landmarks, the quay and the Cut, lamps, props, signals and their cycle, parking (`layout.rs` is pure data); the planned island's generator (`island.rs`, `island/`); chunk streaming of everything drawn (`stream.rs`), parked cars on every spot the camera can show (`parked.rs`), blinking warning lights, the district banner |
 | `src/vehicle/` | Arcade physics (`physics.rs`), traffic, stop lines and police driving (`ai.rs`), car systems, cars sinking in the Cut (`water.rs`) |
 | `src/street.rs` | Pedestrians on sidewalk loops, panic |
 | `src/combat/` | Hitscan (`ray.rs`), shooting, knockdowns and thrown bodies, health, officers on foot (`police.rs`), weapons, pickups and caches (`weapons.rs`), rockets and grenades (`explosives.rs`) |
@@ -115,7 +119,7 @@ The camera is turned 45 degrees, so streets run diagonally. A world point is rot
 ## Checks
 
 ```sh
-cargo test       # chunk of a point, chunks needed and kept for a view, ground tiles without seams, every static thing in exactly one chunk, the cover past the tallest sprite, parked cars and traffic and pedestrians spawned around the player, stacking, physics, AI routing and stop lines, police sight, last known position and search, quiet thefts, heat cooling, layout, districts, landmarks, water, sinking and swimming, projection, hitscan, sound, radio loops, GPS, the map, cheat codes, roadblocks, searchlight, rockets, grenades, caches, thrown bodies, contacts and job chains, every job's state machine
+cargo test       # chunk of a point, chunks needed and kept for a view, ground tiles without seams, every static thing in exactly one chunk, the cover past the tallest sprite, parked cars and traffic and pedestrians spawned around the player, stacking, physics, AI routing and stop lines, police sight, last known position and search, quiet thefts, heat cooling, layout, districts, landmarks, water, sinking and swimming, projection, hitscan, sound, radio loops, GPS, the map, cheat codes, roadblocks, searchlight, rockets, grenades, caches, thrown bodies, contacts and job chains, every job's state machine, the island generator (coast, roads, bridges, harbour, quays, quarters, placement)
 cargo clippy --all-targets
 SINDICATE_SCREENSHOT=shot.png cargo run                         # renders offscreen, saves, quits
 SINDICATE_DEMO=drive SINDICATE_SHOT_AT=6 SINDICATE_SCREENSHOT=shot.png cargo run   # steal a car, drive in circles
@@ -140,4 +144,5 @@ SINDICATE_DEMO=tour cargo run                                            # stand
 SINDICATE_DEMO=tour SINDICATE_SPOT=cranes SINDICATE_SHOT_AT=3 SINDICATE_SCREENSHOT=shot.png cargo run   # one spot: glasshill|kettle|lantern|docks|cranes|mast|hall|tower|cut
 SINDICATE_DEMO=map SINDICATE_SHOT_AT=4 SINDICATE_SCREENSHOT=shot.png cargo run     # police out, then M: the full-screen map (logged)
 SINDICATE_DEMO=cheats SINDICATE_SHOT_AT=6 SINDICATE_SCREENSHOT=shot.png cargo run  # types every cheat word, logs health, heat, cash, ammo and burning cars after each
+SINDICATE_DEMO=islandplan cargo run                                      # the planned island's plan to /tmp/island_plan.png (SINDICATE_PLAN_UNITS world units per pixel, default 6), with generation time and counts
 ```

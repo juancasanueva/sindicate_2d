@@ -441,6 +441,8 @@ pub struct CityLayout {
     /// City edge walls: west, east and north outside the outermost roads, and
     /// the far bank of the Cut to the south.
     pub bounds: [Rect; 4],
+    /// Other fixed walls, such as bridge railings (none in today's city).
+    pub barriers: Vec<Rect>,
 }
 
 /// Landmarks standing in a block lot: the radio mast behind Teo's station in
@@ -455,11 +457,14 @@ const CRANE_BLOCKS: [i32; 3] = [1, 4, 7];
 pub fn crane_rects() -> Vec<Rect> {
     CRANE_BLOCKS
         .iter()
-        .map(|&b| {
-            let x = (b as f32 + 0.5) * BLOCK;
-            Rect::new(x - 20.0, QUAY_EDGE + 6.0, x + 20.0, QUAY_EDGE + 36.0)
-        })
+        .map(|&b| crane_rect((b as f32 + 0.5) * BLOCK, QUAY_EDGE))
         .collect()
+}
+
+/// A harbour crane's footprint centred at `x` on a quay whose edge over the
+/// water (to the south) is at `quay_edge`, clear of the road and the edge.
+pub fn crane_rect(x: f32, quay_edge: f32) -> Rect {
+    Rect::new(x - 20.0, quay_edge + 6.0, x + 20.0, quay_edge + 36.0)
 }
 
 impl CityLayout {
@@ -482,6 +487,7 @@ impl CityLayout {
         walls.extend(self.signals.iter().map(|s| post(s.pos, 1.5)));
         walls.extend(self.props.iter().map(|p| post(p.pos, p.kind.half_size())));
         walls.extend(self.bounds);
+        walls.extend(self.barriers.iter().copied());
         walls
     }
 
@@ -505,15 +511,7 @@ impl CityLayout {
                 let district = district_of_block(IVec2::new(bx, by));
                 let rules = district.rules();
                 if (bx, by) == garage_block {
-                    // The garage: a low wide building with its door on the south road.
-                    garage_rect = Rect::new(lot.min.x + 16.0, lot.min.y, lot.max.x - 16.0, lot.min.y + 70.0);
-                    buildings.push(BuildingSpot {
-                        rect: Rect::new(lot.min.x, lot.min.y + 78.0, lot.max.x, lot.max.y),
-                        floors: 8,
-                        seed: rng.next_u64(),
-                        district,
-                        kind: BuildingKind::Block,
-                    });
+                    garage_rect = garage_lot(lot, district, &mut rng, &mut buildings);
                     continue;
                 }
                 if let Some(&(.., kind)) = LOT_LANDMARKS.iter().find(|(x, y, _)| (*x, *y) == (bx, by)) {
@@ -570,12 +568,26 @@ impl CityLayout {
             garage_rect,
             player_start,
             bounds,
+            barriers: Vec::new(),
         }
     }
 }
 
+/// Vera's garage: a low wide building with its door on the south road, and an
+/// ordinary one behind it. Returns the garage's footprint.
+pub(crate) fn garage_lot(lot: Rect, district: District, rng: &mut Rng, out: &mut Vec<BuildingSpot>) -> Rect {
+    out.push(BuildingSpot {
+        rect: Rect::new(lot.min.x, lot.min.y + 78.0, lot.max.x, lot.max.y),
+        floors: 8,
+        seed: rng.next_u64(),
+        district,
+        kind: BuildingKind::Block,
+    });
+    Rect::new(lot.min.x + 16.0, lot.min.y, lot.max.x - 16.0, lot.min.y + 70.0)
+}
+
 /// Fills a lot that holds a landmark, with ordinary buildings around it.
-fn landmark_lot(kind: LandmarkKind, lot: Rect, district: District, rng: &mut Rng, out: &mut Vec<BuildingSpot>, landmarks: &mut Vec<Landmark>) {
+pub(crate) fn landmark_lot(kind: LandmarkKind, lot: Rect, district: District, rng: &mut Rng, out: &mut Vec<BuildingSpot>, landmarks: &mut Vec<Landmark>) {
     let rules = district.rules();
     let mut building = |rect: Rect, floors: Option<i32>, rng: &mut Rng| {
         let floors = floors.unwrap_or_else(|| rng.range_i32(rules.floors.0, rules.floors.1)) as usize;
@@ -600,7 +612,7 @@ fn landmark_lot(kind: LandmarkKind, lot: Rect, district: District, rng: &mut Rng
 }
 
 /// Rows of stacked containers filling a docks lot, with alleys between them.
-fn container_yard(lot: Rect, district: District, rng: &mut Rng, out: &mut Vec<BuildingSpot>) {
+pub(crate) fn container_yard(lot: Rect, district: District, rng: &mut Rng, out: &mut Vec<BuildingSpot>) {
     const ROW: f32 = 12.0;
     const GAP: f32 = 4.0;
     let mut y = lot.min.y;
@@ -656,8 +668,12 @@ pub fn cache_spots() -> Vec<CacheSpot> {
 /// Splits a lot into one, two or four buildings with alleys between them,
 /// as tall and as split up as its district builds.
 fn split_lot(lot: Rect, district: District, rng: &mut Rng, out: &mut Vec<BuildingSpot>) {
+    split_lot_with(lot, district, district.rules(), rng, out);
+}
+
+/// [`split_lot`] by the given rules, for buildings drawn in `district`'s style.
+pub(crate) fn split_lot_with(lot: Rect, district: District, rules: &DistrictRules, rng: &mut Rng, out: &mut Vec<BuildingSpot>) {
     const ALLEY: f32 = 6.0;
-    let rules = district.rules();
     let mut push = |rect: Rect, rng: &mut Rng| {
         let tall = rng.chance(rules.tall_share);
         let (low, high) = if tall { rules.tall_floors } else { rules.floors };
@@ -688,7 +704,7 @@ fn split_lot(lot: Rect, district: District, rng: &mut Rng, out: &mut Vec<Buildin
     }
 }
 
-fn parking_lot(lot: Rect, rng: &mut Rng) -> Vec<ParkingSpot> {
+pub(crate) fn parking_lot(lot: Rect, rng: &mut Rng) -> Vec<ParkingSpot> {
     let mut spots = Vec::new();
     let mut x = lot.min.x + 14.0;
     while x < lot.max.x - 10.0 {
@@ -1164,6 +1180,71 @@ mod tests {
         }
         assert_eq!(signal_light(true, 0.0), Light::Green);
         assert_eq!(signal_light(false, 0.0), Light::Red);
+    }
+
+    /// FNV-1a over every placed thing and every wall of a layout.
+    fn fingerprint(city: &CityLayout) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut eat = |bits: u64| {
+            for byte in bits.to_le_bytes() {
+                h ^= byte as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let rect = |r: Rect, eat: &mut dyn FnMut(u64)| [r.min.x, r.min.y, r.max.x, r.max.y].iter().for_each(|f| eat(f.to_bits() as u64));
+        for b in &city.buildings {
+            rect(b.rect, &mut eat);
+            eat(b.floors as u64);
+            eat(b.seed);
+            eat(b.district as u64);
+            eat(b.kind as u64);
+        }
+        for l in &city.landmarks {
+            rect(l.rect, &mut eat);
+            eat(l.kind as u64);
+            eat(l.seed);
+        }
+        let point = |p: Vec2, eat: &mut dyn FnMut(u64)| [p.x, p.y].iter().for_each(|f| eat(f.to_bits() as u64));
+        for l in &city.lamps {
+            point(l.pos, &mut eat);
+            eat(l.facing as u64);
+        }
+        for p in &city.props {
+            point(p.pos, &mut eat);
+            eat(p.kind as u64);
+            eat(p.seed);
+        }
+        for s in &city.signals {
+            point(s.pos, &mut eat);
+            eat(s.heading.to_bits() as u64);
+            eat(s.vertical as u64);
+        }
+        for p in &city.parking {
+            point(p.pos, &mut eat);
+            eat(p.heading.to_bits() as u64);
+        }
+        for c in &city.caches {
+            point(c.pos, &mut eat);
+            eat(c.rockets as u64);
+        }
+        for &b in &city.barges {
+            point(b, &mut eat);
+        }
+        for p in [city.garage_drop, city.player_start] {
+            point(p, &mut eat);
+        }
+        for w in city.walls().into_iter().chain(foot_walls(city)).chain([city.garage_rect]) {
+            rect(w, &mut eat);
+        }
+        h
+    }
+
+    #[test]
+    fn todays_city_is_unchanged() {
+        // Pinned before the island generator reused this module's helpers.
+        let city = CityLayout::generate(crate::city::CITY_SEED);
+        assert_eq!(fingerprint(&city), 16447236353260834764, "generate(CITY_SEED) changed");
+        assert_eq!(fingerprint(&CityLayout::generate(42)), 4527808947377229432, "generate(42) changed");
     }
 
     #[test]

@@ -35,6 +35,9 @@
 //!   cruiser (one star), drives round corners out of its sight, waits for the heat to cool and
 //!   delivers the car to Vera (logged: heat, the cruiser heading for the last known spot, paid).
 //!   No heat is set by hand; the car is driven, not moved.
+//! - `SINDICATE_DEMO=islandplan` generates the planned island, writes its plan to
+//!   `/tmp/island_plan.png` (`SINDICATE_PLAN_UNITS` world units per pixel, default 6),
+//!   prints the generation time and what is on it, and quits before the game starts.
 
 use bevy::camera::RenderTarget;
 use bevy::prelude::*;
@@ -52,6 +55,14 @@ pub struct DebugPlugin;
 
 impl Plugin for DebugPlugin {
     fn build(&self, app: &mut App) {
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("islandplan") {
+            let units = std::env::var("SINDICATE_PLAN_UNITS").ok().and_then(|s| s.parse().ok()).unwrap_or(6.0);
+            match crate::city::island::picture::save_plan("/tmp/island_plan.png", units) {
+                Ok(summary) => println!("{summary}"),
+                Err(e) => eprintln!("islandplan: {e}"),
+            }
+            std::process::exit(0);
+        }
         if let Ok(path) = std::env::var("SINDICATE_SCREENSHOT") {
             let at = std::env::var("SINDICATE_SHOT_AT").ok().and_then(|s| s.parse().ok()).unwrap_or(4.0);
             app.insert_resource(Capture { path, at, taken: None, target: Handle::default() })
