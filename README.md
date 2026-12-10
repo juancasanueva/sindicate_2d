@@ -99,7 +99,7 @@ The camera is turned 45 degrees, so streets run diagonally. A world point is rot
 | --- | --- |
 | `src/stacking/` | Slice sheets, rasterizer, Bevy glue (`WorldPos`, `Heading`, `DynamicStack`) |
 | `src/art/` | Procedural voxel models and textures (ground, light pools, beams) |
-| `src/city/` | Seeded road grid, districts and their building rules, landmarks, the quay and the Cut, lamps, props, signals and their cycle, parking (`layout.rs` is pure data); chunk streaming of everything drawn (`stream.rs`), parked cars around the player (`parked.rs`), blinking warning lights, the district banner |
+| `src/city/` | Seeded road grid, districts and their building rules, landmarks, the quay and the Cut, lamps, props, signals and their cycle, parking (`layout.rs` is pure data); chunk streaming of everything drawn (`stream.rs`), parked cars on every spot the camera can show (`parked.rs`), blinking warning lights, the district banner |
 | `src/vehicle/` | Arcade physics (`physics.rs`), traffic, stop lines and police driving (`ai.rs`), car systems, cars sinking in the Cut (`water.rs`) |
 | `src/street.rs` | Pedestrians on sidewalk loops, panic |
 | `src/combat/` | Hitscan (`ray.rs`), shooting, knockdowns and thrown bodies, health, officers on foot (`police.rs`), weapons, pickups and caches (`weapons.rs`), rockets and grenades (`explosives.rs`) |

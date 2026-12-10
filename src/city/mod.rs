@@ -80,9 +80,10 @@ impl Plugin for CityPlugin {
             .init_resource::<parked::Parking>()
             .add_systems(Startup, (stream::setup_streaming, spawn_district_banner))
             .init_resource::<SignalClock>()
-            .add_systems(Update, (run_signals, parked::keep_parked_cars).in_set(GameSet::Rules))
+            // Parked cars go by what the camera shows, once it has moved this frame.
+            .add_systems(Update, (run_signals, parked::keep_parked_cars.after(crate::camera::follow)).in_set(GameSet::Rules))
             // After the camera has moved, before sprites are placed and sorted.
-            .add_systems(Update, stream::stream_chunks.in_set(GameSet::Present).before(place_on_screen))
+            .add_systems(Update, stream::stream_chunks.in_set(GameSet::Present).after(crate::camera::follow).before(place_on_screen))
             .add_systems(Update, (fade_occluding_buildings, blink_beacons, announce_district).in_set(GameSet::Present));
     }
 }

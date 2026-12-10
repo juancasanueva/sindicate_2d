@@ -7,12 +7,16 @@
 //! warning lights), barges, lamps with their light pools, props, signals, and
 //! the ground tile under the chunk. Chunks overlapping the view grown by
 //! `COVER` (how far any of their sprites or reflections reach from their
-//! ground point) are needed this frame; chunks a `PREFETCH` further out are
-//! baked off the main thread (on Bevy's async compute pool) and uploaded when
-//! ready; chunks past a further `HYSTERESIS` are despawned and their images
-//! freed. A needed chunk that is not ready is baked on the spot, on every core,
-//! so nothing is ever missing on screen; that only happens on the first frame
-//! (and after a teleport), and is counted as `late`.
+//! ground point) are needed this frame; chunks a `PREFETCH` beyond the view one
+//! zoom step out are baked off the main thread (on Bevy's async compute pool)
+//! and uploaded when ready; chunks past a further `HYSTERESIS` are despawned
+//! and their images freed. A needed chunk that is not ready is baked on the
+//! spot, on every core (a queued background bake of it is dropped), so nothing
+//! is ever missing on screen. The first frame draws its whole view that way and
+//! is not counted; after it, every such chunk is counted as `late`. Driving at
+//! top speed and a single zoom step out stay within the prefetch; a teleport,
+//! several zoom steps in one frame, or the background bakes falling behind can
+//! still make chunks late.
 //!
 //! A screen-aligned grid rather than a world-aligned one: the camera is turned
 //! 45 degrees, so the view is a rectangle on screen and a diamond in the world.
@@ -27,13 +31,13 @@ use std::time::Instant;
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
 use bevy::tasks::futures::check_ready;
-use bevy::tasks::{AsyncComputeTaskPool, ComputeTaskPool, Task, TaskPool, block_on};
+use bevy::tasks::{AsyncComputeTaskPool, ComputeTaskPool, Task, TaskPool};
 
 use super::layout::{CityLayout, Dir, LampSpot, PropKind, PropSpot, SignalSpot};
 use super::{Beacon, Building, City, FACING_SOUTH, Piece, Signal, mirrored, reflection, voxel_screen};
 use crate::art::models;
 use crate::art::textures::{self, Canvas, GroundGrid};
-use crate::camera::{MainCamera, View};
+use crate::camera::{MIN_ZOOM, MainCamera, View};
 use crate::projection::{self, PPU, z};
 use crate::stacking::raster::StackImage;
 use crate::stacking::render::{Baked, Depth, WorldPos, bake, draw_static, dynamic_stack, static_sprite, upload_static};
@@ -125,13 +129,23 @@ pub struct Plan {
     pub dropped: Vec<ChunkId>,
 }
 
-/// The plan for the screen area `view`, given the chunks held now.
-pub fn plan(grid: &ChunkGrid, view: Rect, held: impl IntoIterator<Item = ChunkId>) -> Plan {
+/// The screen area a camera showing `view` at `zoom` shows one zoom step out
+/// (the same area at the widest zoom).
+pub fn zoomed_out(view: Rect, zoom: u32) -> Rect {
+    let out = zoom.saturating_sub(1).max(MIN_ZOOM);
+    Rect::from_center_size(view.center(), view.size() * zoom.max(MIN_ZOOM) as f32 / out as f32)
+}
+
+/// The plan for the screen area `view` shown at `zoom`, given the chunks held
+/// now. What is loaded ahead covers the view one zoom step out, so zooming
+/// out never has to wait for a bake.
+pub fn plan(grid: &ChunkGrid, view: Rect, zoom: u32, held: impl IntoIterator<Item = ChunkId>) -> Plan {
     let needed = grid.within(grown(view, COVER));
-    let mut wanted = grid.within(grown(view, COVER + Vec2::splat(PREFETCH)));
+    let out = zoomed_out(view, zoom);
+    let mut wanted = grid.within(grown(out, COVER + Vec2::splat(PREFETCH)));
     let center = view.center();
     wanted.sort_by(|a, b| grid.rect(*a).center().distance_squared(center).total_cmp(&grid.rect(*b).center().distance_squared(center)));
-    let keep = grown(view, COVER + Vec2::splat(PREFETCH + HYSTERESIS));
+    let keep = grown(out, COVER + Vec2::splat(PREFETCH + HYSTERESIS));
     let dropped = held.into_iter().filter(|id| grid.rect(*id).intersect(keep).is_empty()).collect();
     Plan { needed, wanted, dropped }
 }
@@ -319,24 +333,30 @@ impl StreamData {
         bake
     }
 
-    /// Draws several chunks now, every piece of work on its own task across all cores.
+    /// Draws several chunks now, every piece of work on its own task across
+    /// all cores. Each chunk's `ms` is the time its own work took, summed over
+    /// the cores that drew it (what `bake` would take); the batch's wall time
+    /// is the caller's to measure.
     pub fn bake_now(&self, ids: &[ChunkId]) -> Vec<ChunkBake> {
-        let start = Instant::now();
         let jobs: Vec<(usize, Work)> = ids.iter().enumerate().flat_map(|(k, id)| self.work(*id).into_iter().map(move |w| (k, w))).collect();
         let pool = ComputeTaskPool::get_or_init(TaskPool::default);
         let done = pool.scope(|scope| {
             for (k, w) in jobs {
-                scope.spawn(async move { (k, self.run(w)) });
+                scope.spawn(async move {
+                    let start = Instant::now();
+                    let done = self.run(w);
+                    (k, done, start.elapsed().as_secs_f32() * 1000.0)
+                });
             }
         });
-        let mut per_chunk: Vec<Vec<Done>> = ids.iter().map(|_| Vec::new()).collect();
-        for (k, d) in done {
-            per_chunk[k].push(d);
+        let mut per_chunk: Vec<(Vec<Done>, f32)> = ids.iter().map(|_| (Vec::new(), 0.0)).collect();
+        for (k, d, ms) in done {
+            per_chunk[k].0.push(d);
+            per_chunk[k].1 += ms;
         }
-        let ms = start.elapsed().as_secs_f32() * 1000.0;
         ids.iter()
             .zip(per_chunk)
-            .map(|(id, done)| ChunkBake { ms, ..self.collect(*id, done) })
+            .map(|(id, (done, ms))| ChunkBake { ms, ..self.collect(*id, done) })
             .collect()
     }
 }
@@ -473,15 +493,17 @@ pub fn setup_streaming(mut commands: Commands, mut images: ResMut<Assets<Image>>
     commands.insert_resource(Streamer { data: Arc::new(data), loaded: HashMap::new(), baking: HashMap::new(), started: false, log, stats: default() });
 }
 
-/// The screen area the main camera shows: around its position, the viewport
-/// over the zoom. Before the camera knows its viewport, the follow camera's view.
-fn visible_area(camera: &Camera, projection: &Projection, transform: &Transform, view: &View) -> Option<Rect> {
+/// The screen area the main camera shows (around its position, the viewport
+/// over the zoom) and its zoom. Before the camera knows its viewport, the
+/// follow camera's view.
+fn visible_area(camera: &Camera, projection: &Projection, transform: &Transform, view: &View) -> Option<(Rect, u32)> {
     let scale = match projection {
         Projection::Orthographic(ortho) => ortho.scale,
         _ => 1.0,
     };
     let size = camera.logical_viewport_size().map(|s| s * scale).unwrap_or(view.size);
-    (size.min_element() > 0.0).then(|| Rect::from_center_size(transform.translation.truncate(), size))
+    let zoom = (1.0 / scale).round().max(MIN_ZOOM as f32) as u32;
+    (size.min_element() > 0.0).then(|| (Rect::from_center_size(transform.translation.truncate(), size), zoom))
 }
 
 /// Keeps the chunks around the view loaded: drops far ones, uploads finished
@@ -496,11 +518,11 @@ pub fn stream_chunks(
     camera: Single<(&Camera, &Projection, &Transform), With<MainCamera>>,
 ) {
     let (camera, projection, transform) = camera.into_inner();
-    let Some(area) = visible_area(camera, projection, transform, &view) else { return };
+    let Some((area, zoom)) = visible_area(camera, projection, transform, &view) else { return };
     let streamer = &mut *streamer;
     let data = streamer.data.clone();
     let held: Vec<ChunkId> = streamer.loaded.keys().chain(streamer.baking.keys()).copied().collect();
-    let plan = plan(&data.grid, area, held);
+    let plan = plan(&data.grid, area, zoom, held);
 
     for id in plan.dropped {
         if let Some(entities) = streamer.loaded.remove(&id) {
@@ -526,18 +548,17 @@ pub fn stream_chunks(
         None => true,
     });
 
-    // Anything that may show this frame and is not ready is drawn now.
+    // Anything that may show this frame and is not ready is drawn now, on
+    // every core. A background bake of it may still be queued behind others:
+    // it is dropped (cancelled) rather than waited for.
     let missing: Vec<ChunkId> =
         plan.needed.iter().copied().filter(|id| !streamer.loaded.contains_key(id) && ready.iter().all(|b| b.id != *id)).collect();
     if !missing.is_empty() {
         let start = Instant::now();
-        let (waiting, fresh): (Vec<ChunkId>, Vec<ChunkId>) = missing.iter().partition(|id| streamer.baking.contains_key(id));
-        ready.extend(data.bake_now(&fresh));
-        for id in waiting {
-            if let Some(task) = streamer.baking.remove(&id) {
-                ready.push(block_on(task));
-            }
+        for id in &missing {
+            streamer.baking.remove(id);
         }
+        ready.extend(data.bake_now(&missing));
         let ms = start.elapsed().as_secs_f32() * 1000.0;
         if streamer.started {
             streamer.stats.late += missing.len();
@@ -674,7 +695,7 @@ mod tests {
         let grid = ChunkGrid::over(&GroundGrid::new());
         let center = grid.origin + Vec2::new(10.5, 6.5) * CHUNK;
         let view = Rect::from_center_size(center, Vec2::new(640.0, 360.0));
-        let p = plan(&grid, view, []);
+        let p = plan(&grid, view, 1, []);
         let needed: HashSet<ChunkId> = p.needed.iter().copied().collect();
         let wanted: HashSet<ChunkId> = p.wanted.iter().copied().collect();
         assert!(needed.is_subset(&wanted));
@@ -689,7 +710,7 @@ mod tests {
         assert!(p.dropped.is_empty());
         // Off the grid, nothing.
         let far = Rect::from_center_size(grid.origin - Vec2::splat(5000.0), Vec2::new(640.0, 360.0));
-        assert!(plan(&grid, far, []).wanted.is_empty());
+        assert!(plan(&grid, far, 1, []).wanted.is_empty());
     }
 
     #[test]
@@ -697,18 +718,18 @@ mod tests {
         let grid = ChunkGrid::over(&GroundGrid::new());
         let start = grid.origin + Vec2::new(10.5, 6.5) * CHUNK;
         let view_at = |x: f32| Rect::from_center_size(start + Vec2::new(x, 0.0), Vec2::new(640.0, 360.0));
-        let held = plan(&grid, view_at(0.0), []).wanted;
+        let held = plan(&grid, view_at(0.0), 1, []).wanted;
         // The leftmost loaded column: dropped only once it is past the hysteresis.
         let left = held.iter().map(|id| id.0.x).min().unwrap();
         let column: Vec<ChunkId> = held.iter().copied().filter(|id| id.0.x == left).collect();
         let edge = grid.rect(column[0]).max.x;
         // Moving right until that column leaves the prefetch area: still held.
         let leaves_wanted = edge + COVER.x + PREFETCH + 320.0 - start.x;
-        let p = plan(&grid, view_at(leaves_wanted + 1.0), held.clone());
+        let p = plan(&grid, view_at(leaves_wanted + 1.0), 1, held.clone());
         assert!(!p.wanted.iter().any(|id| id.0.x == left), "out of the wanted area");
         assert!(p.dropped.is_empty(), "kept by the hysteresis: {:?}", p.dropped);
         // Past the hysteresis too: dropped, and nothing else is.
-        let p = plan(&grid, view_at(leaves_wanted + HYSTERESIS + 1.0), held.clone());
+        let p = plan(&grid, view_at(leaves_wanted + HYSTERESIS + 1.0), 1, held.clone());
         let dropped: HashSet<ChunkId> = p.dropped.iter().copied().collect();
         assert_eq!(dropped, column.iter().copied().collect::<HashSet<_>>());
     }
@@ -720,8 +741,10 @@ mod tests {
         for (cx, cy) in [(3.0, 2.0), (10.5, 6.5), (0.2, 0.2), (grid.count.x as f32 - 0.5, grid.count.y as f32 - 0.5)] {
             for size in [Vec2::new(1280.0, 720.0), Vec2::new(640.0, 1010.0)] {
                 let view = Rect::from_center_size(grid.origin + Vec2::new(cx, cy) * CHUNK, size);
-                let p = plan(&grid, view, all.clone());
-                assert!(p.needed.iter().all(|id| !p.dropped.contains(id)), "{cx},{cy} {size}");
+                for zoom in [1, 2, 3] {
+                    let p = plan(&grid, view, zoom, all.clone());
+                    assert!(p.needed.iter().all(|id| !p.dropped.contains(id)), "{cx},{cy} {size} zoom {zoom}");
+                }
             }
         }
     }
@@ -800,7 +823,7 @@ mod tests {
         // reaches up into it, so its chunk is needed.
         let grid = ChunkGrid::over(&GroundGrid::new());
         let view = Rect::from_center_size(grid.origin + Vec2::new(11.0, 7.0) * CHUNK, Vec2::new(1280.0, 720.0));
-        let needed: HashSet<ChunkId> = plan(&grid, view, []).needed.into_iter().collect();
+        let needed: HashSet<ChunkId> = plan(&grid, view, 1, []).needed.into_iter().collect();
         let tallest_reach = COVER.y - 1.0;
         let below = Vec2::new(view.center().x, view.min.y - tallest_reach);
         let above = Vec2::new(view.center().x, view.max.y + tallest_reach);
@@ -830,6 +853,41 @@ mod tests {
         assert_eq!(now.ground.as_ref().unwrap().0.px, tile.px);
         let stacks = |b: &ChunkBake| b.pieces.iter().map(|p| (p.index, p.stack.clone())).collect::<HashMap<_, _>>();
         assert_eq!(stacks(&now), stacks(&bake));
+    }
+
+    #[test]
+    fn one_zoom_step_out_needs_nothing_outside_what_was_wanted() {
+        let grid = ChunkGrid::over(&GroundGrid::new());
+        for window in [Vec2::new(1280.0, 720.0), Vec2::new(1920.0, 1080.0)] {
+            for (cx, cy) in [(10.5, 6.5), (10.0, 6.0), (3.0, 2.99), (7.01, 4.0), (5.5, 5.0)] {
+                let center = grid.origin + Vec2::new(cx, cy) * CHUNK;
+                for zoom in [2, 3] {
+                    let view = Rect::from_center_size(center, window / zoom as f32);
+                    let wanted: HashSet<ChunkId> = plan(&grid, view, zoom, []).wanted.into_iter().collect();
+                    let out = Rect::from_center_size(center, window / (zoom - 1) as f32);
+                    let z = zoomed_out(view, zoom);
+                    assert!(z.min.abs_diff_eq(out.min, 0.01) && z.max.abs_diff_eq(out.max, 0.01), "{z:?} {out:?}");
+                    let late: Vec<ChunkId> = plan(&grid, out, zoom - 1, []).needed.into_iter().filter(|id| !wanted.contains(id)).collect();
+                    assert!(late.is_empty(), "{window} at {cx},{cy}: zoom {zoom} -> {} needs {late:?}", zoom - 1);
+                    // Held chunks are kept while the zoomed-out view still wants them.
+                    let dropped = plan(&grid, view, zoom, wanted.iter().copied()).dropped;
+                    assert!(dropped.is_empty(), "{dropped:?}");
+                }
+                // At the widest zoom there is no further step out.
+                let widest = Rect::from_center_size(center, window);
+                assert_eq!(zoomed_out(widest, MIN_ZOOM), widest);
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_bake_times_each_chunk_on_its_own() {
+        let data = data();
+        let (&busy, _) = data.index.iter().max_by_key(|(_, c)| c.pieces.len()).unwrap();
+        let bare = data.grid.within(Rect::from_corners(data.grid.origin, data.grid.origin + data.grid.count.as_vec2() * CHUNK));
+        let bare = *bare.iter().find(|id| !data.index.contains_key(id)).expect("a chunk with only ground");
+        let bakes = data.bake_now(&[busy, bare]);
+        assert!(bakes[1].ms < bakes[0].ms, "ground only {} ms, busiest {} ms", bakes[1].ms, bakes[0].ms);
     }
 
     #[test]

@@ -1434,11 +1434,18 @@ fn demo_sort(
 }
 
 
-/// Path of the sortall sweep: along every other east/west road, back and forth.
+/// Path of the sortall sweep, back and forth across the whole width of the
+/// city: along every other east/west road from the north edge (road `GRID`)
+/// down, then along the quay road on the south edge (road 0), whatever the
+/// size of the grid.
 fn sweep_path() -> Vec<Vec2> {
     use crate::city::layout::{BLOCK, GRID};
+    let mut lines: Vec<i32> = (0..=GRID).rev().step_by(2).collect();
+    if lines.last() != Some(&0) {
+        lines.push(0);
+    }
     let mut path = Vec::new();
-    for (k, line) in [9, 7, 5, 3, 1, 0].into_iter().enumerate() {
+    for (k, line) in lines.into_iter().enumerate() {
         let (a, b) = if k % 2 == 0 { (0, GRID) } else { (GRID, 0) };
         path.push(Vec2::new(a as f32, line as f32) * BLOCK);
         path.push(Vec2::new(b as f32, line as f32) * BLOCK);
@@ -1460,8 +1467,9 @@ fn along_path(path: &[Vec2], mut distance: f32) -> Option<(Vec2, Vec2)> {
     None
 }
 
-/// Seconds the sortall sweep takes, starting a second in.
-const SWEEP_SECS: f32 = 30.0;
+/// How fast the sortall sweep goes, in units a second, starting a second in:
+/// about 30 s across today's 9 x 9 grid; a bigger city takes longer.
+const SWEEP_SPEED: f32 = 370.0;
 
 /// Walks the player across the whole city for the sortall check, so every
 /// part of it is streamed in (and `zcheck`ed) on the way.
@@ -1482,13 +1490,19 @@ fn sweep_city(
         return;
     }
     let path = sweep_path();
-    let length: f32 = path.windows(2).map(|l| l[0].distance(l[1])).sum();
-    match along_path(&path, (now - 1.0) / SWEEP_SECS * length) {
+    match along_path(&path, (now - 1.0) * SWEEP_SPEED) {
         Some((at, _)) => player.into_inner().0 = at,
         None => {
             *done = true;
             let stats = streamer.stats;
-            info!("sortall: swept the city in {SWEEP_SECS} s; chunks loaded {} unloaded {} (late {}), {} loaded now", stats.loads, stats.unloads, stats.late, stats.loaded);
+            info!(
+                "sortall: swept the city in {:.1} s; chunks loaded {} unloaded {} (late {}), {} loaded now",
+                now - 1.0,
+                stats.loads,
+                stats.unloads,
+                stats.late,
+                stats.loaded
+            );
         }
     }
 }
@@ -1512,8 +1526,9 @@ struct StreamDrive {
 }
 
 /// Gets in a car and drives it at top speed round the whole city and back:
-/// west to the edge, north, east along the top, down the east side, west
-/// along the quay and back to the start. Logs streaming and frame times.
+/// from the garage's road west to the edge, north, east along the top, down
+/// the east side, west along the quay and back to the start, the corners
+/// taken from the city's size. Logs streaming and frame times.
 #[allow(clippy::too_many_arguments)]
 fn demo_stream(
     time: Res<Time>,
@@ -1528,7 +1543,7 @@ fn demo_stream(
     player: Single<(&Player, &mut WorldPos)>,
     mut cars: Query<&mut Car, Without<Player>>,
 ) {
-    use crate::city::layout::BLOCK;
+    use crate::city::layout::{BLOCK, city_size, nearest_line};
     let now = time.elapsed_secs();
     let (player, mut pos) = player.into_inner();
     keys.release(KeyCode::KeyE);
@@ -1553,9 +1568,11 @@ fn demo_stream(
             }
         }
         (1, Some(_)) => {
-            let p = |x: f32, y: f32| Vec2::new(x, y) * BLOCK;
-            let start = Vec2::new(city.0.garage_drop.x, 3.0 * BLOCK);
-            drive.path = vec![start, p(0.0, 3.0), p(0.0, 9.0), p(9.0, 9.0), p(9.0, 0.0), p(0.0, 0.0), p(0.0, 3.0), start];
+            // On the road in front of the garage, then round the city's edge roads.
+            let start = Vec2::new(city.0.garage_drop.x, nearest_line(city.0.garage_drop.y) as f32 * BLOCK);
+            let edge = city_size();
+            let west = Vec2::new(0.0, start.y);
+            drive.path = vec![start, west, Vec2::new(0.0, edge), Vec2::splat(edge), Vec2::new(edge, 0.0), Vec2::ZERO, west, start];
             drive.started = now;
             drive.logged = now;
             let length: f32 = drive.path.windows(2).map(|l| l[0].distance(l[1])).sum();

@@ -14,7 +14,8 @@ use crate::projection::{self, z};
 use crate::stacking::render::WorldPos;
 use crate::vehicle::Car;
 
-const MIN_ZOOM: u32 = 1;
+/// The widest zoom: one screen pixel per art pixel.
+pub const MIN_ZOOM: u32 = 1;
 const MAX_ZOOM: u32 = 3;
 /// How far ahead of a moving car the camera looks, in world units.
 pub const LEAD_MAX: f32 = 80.0;
@@ -24,6 +25,7 @@ pub struct CameraPlugin;
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<View>()
+            .init_resource::<WidestView>()
             .add_systems(Startup, spawn_camera)
             .add_systems(Update, zoom.in_set(GameSet::Input))
             .add_systems(Update, (follow, cover_view_with_vignette).chain().in_set(GameSet::Rules));
@@ -36,6 +38,12 @@ pub struct View {
     pub center: Vec2,
     pub size: Vec2,
 }
+
+/// The size of the visible area at the widest zoom (the window at
+/// `MIN_ZOOM`), in screen-space world pixels; it is centered on `View::center`.
+/// The most the player can ever see from where the camera is.
+#[derive(Resource, Default)]
+pub struct WidestView(pub Vec2);
 
 #[derive(Component)]
 pub struct MainCamera {
@@ -95,10 +103,11 @@ fn zoom(mut wheel: MessageReader<MouseWheel>, camera: Single<(&mut MainCamera, &
     }
 }
 
-fn follow(
+pub fn follow(
     time: Res<Time>,
     window: Single<&Window>,
     mut view: ResMut<View>,
+    mut widest: ResMut<WidestView>,
     player: Single<(&Player, &WorldPos)>,
     cars: Query<&Car>,
     camera: Single<(&mut MainCamera, &mut Transform)>,
@@ -114,6 +123,7 @@ fn follow(
     transform.translation = center.extend(transform.translation.z);
     view.center = center;
     view.size = window.resolution.size() / camera.zoom as f32;
+    widest.0 = window.resolution.size() / MIN_ZOOM as f32;
 }
 
 fn cover_view_with_vignette(view: Res<View>, vignette: Single<(&mut Transform, &mut Sprite), With<Vignette>>) {
