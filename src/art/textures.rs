@@ -2,13 +2,14 @@
 //! vignette and small HUD-in-world markers. Soft gradients are dithered with a
 //! Bayer matrix so they stay pixel art.
 
+use std::ops::Range;
+
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
-use crate::city::layout::{BLOCK, CityLayout, EDGE, FAR_BANK, QUAY_EDGE, ROAD_HALF, SIDEWALK, city_size, nearest_line, on_quay, shows_water};
+use crate::city::layout::{BLOCK, EDGE, FAR_BANK, QUAY_EDGE, ROAD_HALF, SIDEWALK, city_size, nearest_line, on_quay, shows_water};
 use crate::projection::{PPU, SQUASH, from_screen, to_camera, to_screen};
-use crate::util::par::par_map;
 use crate::stacking::raster::StackImage;
 use crate::stacking::sheet::{CLEAR, Rgba};
 
@@ -86,16 +87,37 @@ pub fn ground_area() -> Rect {
     Rect::new(-GROUND_MARGIN, FAR_BANK - GROUND_MARGIN, size + GROUND_MARGIN, size + GROUND_MARGIN)
 }
 
-/// The whole city floor, drawn in screen space (already squashed).
-/// Returns the canvas and the screen position of its bottom-left corner.
-pub fn ground(_layout: &CityLayout) -> (Canvas, Vec2) {
-    let size = city_size();
-    let area = ground_area();
-    let corners = [area.min, Vec2::new(area.max.x, area.min.y), Vec2::new(area.min.x, area.max.y), area.max].map(to_screen);
-    let min = corners.iter().copied().reduce(Vec2::min).unwrap();
-    let max = corners.iter().copied().reduce(Vec2::max).unwrap();
-    let (width, height) = ((max.x - min.x) as usize, (max.y - min.y) as usize);
+/// The ground's pixel grid on screen: one image would cover `ground_area`
+/// from `min` (its bottom-left corner, whole screen pixels), `w` by `h`
+/// pixels. The ground is drawn in tiles that are windows of this grid, so
+/// every pixel is the same whichever tile draws it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroundGrid {
+    pub min: Vec2,
+    pub w: usize,
+    pub h: usize,
+}
 
+impl GroundGrid {
+    /// The grid over `ground_area`.
+    pub fn new() -> Self {
+        let area = ground_area();
+        let corners = [area.min, Vec2::new(area.max.x, area.min.y), Vec2::new(area.min.x, area.max.y), area.max].map(to_screen);
+        let min = corners.iter().copied().reduce(Vec2::min).unwrap();
+        let max = corners.iter().copied().reduce(Vec2::max).unwrap();
+        Self { min, w: (max.x - min.x) as usize, h: (max.y - min.y) as usize }
+    }
+}
+
+impl Default for GroundGrid {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The city floor at column `col` (from the left) and `row` (from the top)
+/// of the ground grid, in screen space (already squashed).
+pub fn ground_pixel(grid: &GroundGrid, col: usize, row: usize) -> Rgba {
     const ASPHALT: [u8; 3] = [33, 36, 50];
     const PUDDLE: [u8; 3] = [20, 24, 40];
     const SHEEN: [u8; 3] = [64, 74, 104];
@@ -105,51 +127,59 @@ pub fn ground(_layout: &CityLayout) -> (Canvas, Vec2) {
     const LINE: [u8; 3] = [150, 118, 52];
     const STRIPE: [u8; 3] = [86, 90, 104];
 
-    let rows = par_map((0..height).collect(), |row| {
-        let screen_y = max.y - row as f32 - 0.5;
-        (0..width).map(|col| {
-            let world = from_screen(Vec2::new(min.x + col as f32 + 0.5, screen_y));
-            let (wx, wy) = (world.x, world.y);
-            let grain = ((hash(col as i32, row as i32, 7) - 0.5) * 6.0) as i32;
-            if wy < -ROAD_HALF {
-                return harbour(world, col, row, grain);
-            }
-            let inside = (-ROAD_HALF..=size + ROAD_HALF).contains(&wx) && (-ROAD_HALF..=size + ROAD_HALF).contains(&wy);
-            if !inside {
-                return tint(VOID, grain);
-            }
-            let lx = wx - nearest_line(wx) as f32 * BLOCK;
-            let ly = wy - nearest_line(wy) as f32 * BLOCK;
-            let on_v = lx.abs() <= ROAD_HALF;
-            let on_h = ly.abs() <= ROAD_HALF;
+    let size = city_size();
+    let screen_y = grid.min.y + grid.h as f32 - row as f32 - 0.5;
+    let world = from_screen(Vec2::new(grid.min.x + col as f32 + 0.5, screen_y));
+    let (wx, wy) = (world.x, world.y);
+    let grain = ((hash(col as i32, row as i32, 7) - 0.5) * 6.0) as i32;
+    if wy < -ROAD_HALF {
+        return harbour(world, col, row, grain);
+    }
+    let inside = (-ROAD_HALF..=size + ROAD_HALF).contains(&wx) && (-ROAD_HALF..=size + ROAD_HALF).contains(&wy);
+    if !inside {
+        return tint(VOID, grain);
+    }
+    let lx = wx - nearest_line(wx) as f32 * BLOCK;
+    let ly = wy - nearest_line(wy) as f32 * BLOCK;
+    let on_v = lx.abs() <= ROAD_HALF;
+    let on_h = ly.abs() <= ROAD_HALF;
 
-            if on_v || on_h {
-                if puddle(wx, wy) > PUDDLE_LEVEL {
-                    if puddle(wx, wy + 1.4) <= PUDDLE_LEVEL { tint(SHEEN, grain) } else { tint(PUDDLE, grain) }
-                } else if center_line(on_v, on_h, lx, wy) || center_line(on_h, on_v, ly, wx) {
-                    tint(LINE, grain)
-                } else if crosswalk(on_v, on_h, lx, ly) || crosswalk(on_h, on_v, ly, lx) {
-                    tint(STRIPE, grain)
-                } else {
-                    tint(ASPHALT, grain + ((noise(wx, wy, 40.0, 3) - 0.5) * 10.0) as i32)
-                }
-            } else if lx.abs() <= ROAD_HALF + SIDEWALK || ly.abs() <= ROAD_HALF + SIDEWALK {
-                let curb = lx.abs() <= ROAD_HALF + 1.0 || ly.abs() <= ROAD_HALF + 1.0;
-                let seam = (wx.rem_euclid(8.0) < 1.0) || (wy.rem_euclid(8.0) < 1.0);
-                if curb {
-                    tint(SIDEWALK_C, 22)
-                } else if seam {
-                    tint(SIDEWALK_C, grain - 8)
-                } else {
-                    tint(SIDEWALK_C, grain)
-                }
-            } else {
-                tint(LOT, grain)
-            }
-        })
-        .collect::<Vec<Rgba>>()
-    });
-    (Canvas { w: width, h: height, px: rows.concat() }, min)
+    if on_v || on_h {
+        if puddle(wx, wy) > PUDDLE_LEVEL {
+            if puddle(wx, wy + 1.4) <= PUDDLE_LEVEL { tint(SHEEN, grain) } else { tint(PUDDLE, grain) }
+        } else if center_line(on_v, on_h, lx, wy) || center_line(on_h, on_v, ly, wx) {
+            tint(LINE, grain)
+        } else if crosswalk(on_v, on_h, lx, ly) || crosswalk(on_h, on_v, ly, lx) {
+            tint(STRIPE, grain)
+        } else {
+            tint(ASPHALT, grain + ((noise(wx, wy, 40.0, 3) - 0.5) * 10.0) as i32)
+        }
+    } else if lx.abs() <= ROAD_HALF + SIDEWALK || ly.abs() <= ROAD_HALF + SIDEWALK {
+        let curb = lx.abs() <= ROAD_HALF + 1.0 || ly.abs() <= ROAD_HALF + 1.0;
+        let seam = (wx.rem_euclid(8.0) < 1.0) || (wy.rem_euclid(8.0) < 1.0);
+        if curb {
+            tint(SIDEWALK_C, 22)
+        } else if seam {
+            tint(SIDEWALK_C, grain - 8)
+        } else {
+            tint(SIDEWALK_C, grain)
+        }
+    } else {
+        tint(LOT, grain)
+    }
+}
+
+/// A tile of the ground: columns `cols` and rows `rows` (counted from the
+/// top) of the ground grid. Returns the canvas and the screen position of its
+/// bottom-left corner.
+pub fn ground_tile(grid: &GroundGrid, cols: Range<usize>, rows: Range<usize>) -> (Canvas, Vec2) {
+    let (w, h) = (cols.len(), rows.len());
+    let mut px = Vec::with_capacity(w * h);
+    for row in rows.clone() {
+        px.extend(cols.clone().map(|col| ground_pixel(grid, col, row)));
+    }
+    let corner = grid.min + Vec2::new(cols.start as f32, (grid.h - rows.end) as f32);
+    (Canvas { w, h, px }, corner)
 }
 
 const PUDDLE_LEVEL: f32 = 0.7;
@@ -607,25 +637,57 @@ mod tests {
 
     #[test]
     fn ground_covers_the_city_with_margin() {
-        let (canvas, corner) = ground(&CityLayout::generate(1));
-        // Each city corner, plus margin, and the far bank of the Cut land inside the canvas.
+        let grid = GroundGrid::new();
+        // Each city corner, plus margin, and the far bank of the Cut land inside the grid.
         let area = ground_area();
         let span = area.width() + area.height();
-        assert!((canvas.w as f32 - span * std::f32::consts::FRAC_1_SQRT_2 * PPU).abs() <= 2.0);
+        assert!((grid.w as f32 - span * std::f32::consts::FRAC_1_SQRT_2 * PPU).abs() <= 2.0);
         let far = Vec2::new(city_size() / 2.0, FAR_BANK - 20.0);
         for c in [Vec2::ZERO, Vec2::splat(city_size()), Vec2::new(0.0, city_size()), Vec2::new(city_size(), 0.0), far] {
-            let s = to_screen(c) - corner;
-            assert!(s.x >= 0.0 && s.y >= 0.0 && s.x < canvas.w as f32 && s.y < canvas.h as f32, "{c} outside");
+            let s = to_screen(c) - grid.min;
+            assert!(s.x >= 0.0 && s.y >= 0.0 && s.x < grid.w as f32 && s.y < grid.h as f32, "{c} outside");
         }
         // The water is darker and bluer than the quay next to it.
         let pixel = |world: Vec2| {
-            let s = to_screen(world) - corner;
-            canvas.px[(canvas.h - 1 - s.y as usize) * canvas.w + s.x as usize]
+            let s = to_screen(world) - grid.min;
+            ground_pixel(&grid, s.x as usize, grid.h - 1 - s.y as usize)
         };
         let (water, quay) = (pixel(Vec2::new(600.0, QUAY_EDGE - 60.0)), pixel(Vec2::new(600.0, QUAY_EDGE + 20.0)));
         let light = |p: Rgba| p[0] as u32 + p[1] as u32 + p[2] as u32;
         assert!(light(water) < light(quay), "{water:?} vs {quay:?}");
         assert!(water[2] > water[0], "water is blue: {water:?}");
+    }
+
+    #[test]
+    fn ground_tiles_meet_without_seams() {
+        let grid = GroundGrid::new();
+        // A 3 x 2 window over roads, sidewalks, the quay and the Cut, drawn as one
+        // tile and as six: every pixel and every corner agrees.
+        let s = to_screen(Vec2::new(3.0 * BLOCK, QUAY_EDGE)) - grid.min;
+        let (c0, r0) = (s.x as usize - 150, grid.h - s.y as usize - 100);
+        let (tw, th) = (100, 90);
+        let (whole, whole_corner) = ground_tile(&grid, c0..c0 + 3 * tw, r0..r0 + 2 * th);
+        let mut kinds = std::collections::HashSet::new();
+        for i in 0..3 {
+            for j in 0..2 {
+                let (tile, corner) = ground_tile(&grid, c0 + i * tw..c0 + (i + 1) * tw, r0 + j * th..r0 + (j + 1) * th);
+                assert_eq!((tile.w, tile.h), (tw, th));
+                // Rows count from the top, corners from the bottom.
+                assert_eq!(corner, whole_corner + Vec2::new((i * tw) as f32, ((1 - j) * th) as f32), "tile {i},{j}");
+                for y in 0..th {
+                    for x in 0..tw {
+                        let p = tile.px[y * tw + x];
+                        assert_eq!(p, whole.px[(j * th + y) * whole.w + i * tw + x], "tile {i},{j} pixel {x},{y}");
+                        kinds.insert(p);
+                    }
+                }
+            }
+        }
+        assert!(kinds.len() > 20, "the window should cross several kinds of ground");
+        // A one-pixel tile is that pixel, one row below the window's top.
+        let (one, corner) = ground_tile(&grid, c0..c0 + 1, r0..r0 + 1);
+        assert_eq!(one.px[0], whole.px[0]);
+        assert_eq!(corner, whole_corner + Vec2::new(0.0, (2 * th - 1) as f32));
     }
 
     #[test]

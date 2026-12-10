@@ -148,7 +148,12 @@ pub fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, city: Re
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
-    commands.insert_resource(Minimap { image: images.add(image), base: BaseMap::draw(&city) });
+    // Drawn from the layout alone (no baked sprites). It grows with the city's
+    // area times its building count: fine here, to be tiled for a bigger map.
+    let start = std::time::Instant::now();
+    let base = BaseMap::draw(&city);
+    info!("minimap: base map {}x{} drawn in {:.0} ms", base.w, base.h, start.elapsed().as_secs_f32() * 1000.0);
+    commands.insert_resource(Minimap { image: images.add(image), base });
 }
 
 /// A drive along the road grid from `from` to `to`: onto the nearest road,

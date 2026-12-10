@@ -87,13 +87,19 @@ pub fn rasterize_reflection(sheet: &SliceSheet, params: StackParams) -> StackIma
     rasterize_inner(sheet, params, None, Fit::Tight, true)
 }
 
-fn rasterize_inner(sheet: &SliceSheet, params: StackParams, outline: Option<Rgba>, fit: Fit, mirror: bool) -> StackImage {
-    assert!(params.squash > 0.0, "squash must be positive");
-    assert!(params.spacing >= 0.0, "spacing must not be negative");
+/// The buffer a stack is drawn into, before anything is drawn.
+struct Frame {
+    reach_x: usize,
+    reach_y: usize,
+    width: usize,
+    height: usize,
+    origin: (usize, usize),
+}
 
+fn frame(w: usize, h: usize, count: usize, params: StackParams, outline: bool, fit: Fit, mirror: bool) -> Frame {
     let (sin, cos) = params.turn.sin_cos();
-    let half_w = sheet.w as f32 / 2.0;
-    let half_h = sheet.h as f32 / 2.0;
+    let half_w = w as f32 / 2.0;
+    let half_h = h as f32 / 2.0;
     // Half extents of one turned, squashed slice, plus a pixel of slack.
     let (reach_x, reach_y) = match fit {
         Fit::Tight => (
@@ -107,16 +113,34 @@ fn rasterize_inner(sheet: &SliceSheet, params: StackParams, outline: Option<Rgba
     };
     let reach_x = reach_x.ceil() as usize + 1;
     let reach_y = reach_y.ceil() as usize + 1;
+    let max_lift = lift(count.saturating_sub(1), params.spacing);
+    let pad = usize::from(outline);
+    let width = 2 * (reach_x + pad);
+    let height = 2 * (reach_y + pad) + max_lift;
+    let origin = (pad + reach_x, pad + reach_y + if mirror { 0 } else { max_lift });
+    Frame { reach_x, reach_y, width, height, origin }
+}
+
+/// Width, height and ground origin of the image drawn for a sheet `w` x `h`
+/// pixels with `count` slices, without drawing it: `rasterize_fit` (with an
+/// outline if `outline`), or `rasterize_reflection` if `mirror`.
+pub fn stack_frame(w: usize, h: usize, count: usize, params: StackParams, outline: bool, fit: Fit, mirror: bool) -> (usize, usize, (usize, usize)) {
+    let f = frame(w, h, count, params, outline, fit, mirror);
+    (f.width, f.height, f.origin)
+}
+
+fn rasterize_inner(sheet: &SliceSheet, params: StackParams, outline: Option<Rgba>, fit: Fit, mirror: bool) -> StackImage {
+    assert!(params.squash > 0.0, "squash must be positive");
+    assert!(params.spacing >= 0.0, "spacing must not be negative");
+
+    let (sin, cos) = params.turn.sin_cos();
+    let half_w = sheet.w as f32 / 2.0;
+    let half_h = sheet.h as f32 / 2.0;
+    let Frame { reach_x, reach_y, width, height, origin } = frame(sheet.w, sheet.h, sheet.count, params, outline.is_some(), fit, mirror);
     // Squashing skips source rows. Put the slice's lowest edge on a pixel
     // boundary so the front row (the facade once stacked) is always sampled.
     let front = params.squash * (sin.abs() * half_w + cos.abs() * half_h);
     let bias = front.ceil() - front;
-    let max_lift = lift(sheet.count.saturating_sub(1), params.spacing);
-    let pad = usize::from(outline.is_some());
-
-    let width = 2 * (reach_x + pad);
-    let height = 2 * (reach_y + pad) + max_lift;
-    let origin = (pad + reach_x, pad + reach_y + if mirror { 0 } else { max_lift });
     let mut pixels = vec![CLEAR; width * height];
 
     let order: Box<dyn Iterator<Item = usize>> = if mirror { Box::new((0..sheet.count).rev()) } else { Box::new(0..sheet.count) };
@@ -325,6 +349,18 @@ mod tests {
             let image = rasterize(&sheet, StackParams::new(0.0, 0.75, 1.0), None);
             let facade = image.pixels.iter().filter(|p| **p == red).count();
             assert!(facade >= 5 * 6, "depth {depth}: only {facade} facade pixels");
+        }
+    }
+
+    #[test]
+    fn the_frame_matches_what_is_drawn() {
+        let sheet = test_sheet(12, 22, 9);
+        for turn in [0.0, 0.4, 1.9] {
+            let params = StackParams::new(turn, 0.6, 1.0);
+            let drawn = rasterize(&sheet, params, Some([1, 2, 3, 255]));
+            assert_eq!(stack_frame(12, 22, 9, params, true, Fit::Tight, false), (drawn.width, drawn.height, drawn.origin));
+            let mirror = rasterize_reflection(&sheet, params);
+            assert_eq!(stack_frame(12, 22, 9, params, false, Fit::Tight, true), (mirror.width, mirror.height, mirror.origin));
         }
     }
 

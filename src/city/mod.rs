@@ -1,28 +1,25 @@
-//! The city: ground, buildings and landmarks, street lamps, the harbour,
-//! parked cars, and the district banner shown on entering a district.
+//! The city: its layout (pure data, global), and what is drawn of it:
+//! buildings and landmarks, street lamps, the harbour and the ground, streamed
+//! in chunks around the camera (`stream.rs`); parked cars kept around the
+//! player (`parked.rs`); the district banner shown on entering a district.
 
 pub mod layout;
+pub mod parked;
+pub mod stream;
 
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
 
-use std::sync::Arc;
-
-use self::layout::{BuildingKind, BuildingSpot, CityLayout, District, DistrictWatch, Landmark, PropKind};
+use self::layout::{BuildingKind, BuildingSpot, CityLayout, District, DistrictWatch, Landmark};
 use crate::art::models;
 use crate::art::textures;
-use crate::game::{GameRng, GameSet};
+use crate::game::GameSet;
 use crate::player::Player;
 use crate::projection::{self, PPU, z};
 use crate::stacking::raster::{StackImage, rasterize_reflection};
-use crate::stacking::render::{
-    Baked, Depth, DynamicStack, SPACING, WorldPos, bake, draw_static, dynamic_stack, stack_params, static_sprite, static_stack,
-    upload, upload_static,
-};
+use crate::stacking::render::{Depth, DynamicStack, SPACING, WorldPos, place_on_screen, stack_params, upload};
 use crate::stacking::sheet::SliceSheet;
-use crate::util::par::par_map;
 use crate::util::rng::Rng;
-use crate::vehicle::{BeamImage, CarArt, spawn_civilian};
 
 pub const CITY_SEED: u64 = 1999;
 
@@ -80,166 +77,71 @@ impl Plugin for CityPlugin {
             .insert_resource(FootWalls(layout::foot_walls(&layout)))
             .insert_resource(City(layout))
             .init_resource::<DistrictBanner>()
-            .add_systems(Startup, (spawn_city, spawn_district_banner))
+            .init_resource::<parked::Parking>()
+            .add_systems(Startup, (stream::setup_streaming, spawn_district_banner))
             .init_resource::<SignalClock>()
-            .add_systems(Update, run_signals.in_set(GameSet::Rules))
+            .add_systems(Update, (run_signals, parked::keep_parked_cars).in_set(GameSet::Rules))
+            // After the camera has moved, before sprites are placed and sorted.
+            .add_systems(Update, stream::stream_chunks.in_set(GameSet::Present).before(place_on_screen))
             .add_systems(Update, (fade_occluding_buildings, blink_beacons, announce_district).in_set(GameSet::Present));
     }
 }
 
-fn spawn_city(
-    mut commands: Commands,
-    mut images: ResMut<Assets<Image>>,
-    city: Res<City>,
-    car_art: Res<CarArt>,
-    beam: Res<BeamImage>,
-    mut rng: ResMut<GameRng>,
-) {
-    let layout = &city.0;
-
-    let (ground, corner) = textures::ground(layout);
-    commands.spawn((
-        Sprite::from_image(images.add(ground.to_image())),
-        Anchor::BOTTOM_LEFT,
-        Transform::from_xyz(corner.x, corner.y, z::GROUND),
-    ));
-
-    // Models face +y in their sheets; facing south keeps them aligned with the street grid.
-    let facing_south = -std::f32::consts::FRAC_PI_2;
-    let mut pieces: Vec<Piece> = layout.buildings.iter().cloned().map(Piece::Building).collect();
-    // Vera's shop.
-    pieces.push(Piece::Building(BuildingSpot {
-        rect: layout.garage_rect,
-        floors: 4,
-        seed: 7,
-        district: District::LanternMile,
-        kind: BuildingKind::Block,
-    }));
-    // Landmarks are the heaviest to draw: spread them over the workers' chunks.
-    let stride = pieces.len() / layout.landmarks.len().max(1);
-    for (i, landmark) in layout.landmarks.iter().enumerate() {
-        pieces.insert((i * (stride + 1)).min(pieces.len()), Piece::Landmark(landmark.clone()));
-    }
-    // Buildings are the bulk of startup work: draw them on every core, upload here.
-    let drawn = par_map(pieces, |piece| {
-        let (art, footprint, model, lights) = piece.model();
-        let sheet = model.to_slice_sheet();
-        let center = art.center();
-        let lights: Vec<Vec2> = lights.into_iter().map(|v| voxel_screen(center, (model.w, model.d), v)).collect();
-        (art, footprint, draw_static(&sheet, facing_south), mirrored(&sheet, facing_south, center), lights)
-    });
-    let halo = images.add(textures::light_pool(8.0, [255, 60, 60], 0.5).to_image());
-    for (art, footprint, stack, mirror, lights) in drawn {
-        let center = art.center();
-        commands.spawn(reflection(&mut images, &mirror, center));
-        let baked = upload_static(&mut images, &stack);
-        let screen_rect = baked.screen_rect(projection::to_screen(center));
-        let depth = projection::depth(center);
-        let building = Building { rect: footprint, screen_rect, depth };
-        commands.spawn((static_sprite(&baked, center), building));
-        for (i, at) in lights.into_iter().enumerate() {
-            // Just over the landmark, under anything drawn in front of it.
-            commands
-                .spawn((
-                    Sprite::from_color(Color::srgb(3.2, 0.35, 0.3), Vec2::splat(2.0)),
-                    Transform::from_translation(at.round().extend(depth + 0.0005)),
-                    Visibility::Hidden,
-                    Beacon { phase: i as f32 * 0.37 + center.x * 0.01 },
-                ))
-                .with_child((Sprite { image: halo.clone(), color: Color::srgba(1.0, 1.0, 1.0, 0.8), ..default() }, Transform::from_xyz(0.0, 0.0, -0.0001)));
-        }
-    }
-
-    // Barges moored out in the Cut, mirrored in the water.
-    let mut barge_rng = Rng::new(5);
-    for &pos in &layout.barges {
-        let sheet = models::barge(&mut barge_rng).to_slice_sheet();
-        commands.spawn(reflection(&mut images, &mirrored(&sheet, 0.0, pos), pos));
-        commands.spawn(static_stack(&mut images, &sheet, 0.0, pos));
-    }
-
-    let lamp = models::street_lamp().to_slice_sheet();
-    let pool = images.add(textures::light_pool(34.0 * PPU, [255, 186, 96], 0.42).to_image());
-    let streak = images.add(textures::reflection_streak(36, [255, 196, 110]).to_image());
-    for spot in &layout.lamps {
-        let heading = spot.facing.vec().to_angle();
-        commands.spawn(reflection(&mut images, &mirrored(&lamp, heading, spot.pos), spot.pos));
-        commands.spawn(static_stack(&mut images, &lamp, heading, spot.pos));
-        let head = spot.pos + spot.facing.vec() * 5.5;
-        commands.spawn((WorldPos(head), Depth::Fixed(z::LIGHT), Sprite::from_image(pool.clone()), Transform::default()));
-        commands.spawn((
-            WorldPos(head),
-            Depth::Fixed(z::LIGHT + 0.1),
-            Sprite::from_image(streak.clone()),
-            Anchor::TOP_CENTER,
-            Transform::default(),
-        ));
-    }
-
-    // Small props: one baked image per kind (palms get a few variants).
-    let mut variants: Vec<(PropKind, SliceSheet, f32, Baked)> = Vec::new();
-    let mut prop_rng = Rng::new(77);
-    let mut add = |kind, sheet: SliceSheet, heading, images: &mut Assets<Image>| {
-        let baked = bake(images, &sheet, heading);
-        variants.push((kind, sheet, heading, baked));
-    };
-    for _ in 0..4 {
-        add(PropKind::Palm, models::palm(&mut prop_rng).to_slice_sheet(), 0.0, &mut images);
-    }
-    add(PropKind::Bin, models::trash_bin().to_slice_sheet(), facing_south, &mut images);
-    add(PropKind::Hydrant, models::hydrant().to_slice_sheet(), facing_south, &mut images);
-    add(PropKind::NewsBox, models::news_box().to_slice_sheet(), facing_south, &mut images);
-    for variant in 0..3 {
-        add(PropKind::Stall, models::stall(variant).to_slice_sheet(), facing_south, &mut images);
-    }
-    add(PropKind::Bollard, models::bollard().to_slice_sheet(), facing_south, &mut images);
-    add(PropKind::Crates, models::crates().to_slice_sheet(), facing_south, &mut images);
-    for prop in &layout.props {
-        let options: Vec<_> = variants.iter().filter(|(k, ..)| *k == prop.kind).collect();
-        let (_, sheet, heading, baked) = options[(prop.seed % options.len() as u64) as usize];
-        commands.spawn(reflection(&mut images, &mirrored(sheet, *heading, prop.pos), prop.pos));
-        commands.spawn(static_sprite(baked, prop.pos));
-    }
-
-    let signal_frames: Vec<Arc<SliceSheet>> = (0..3).map(|lit| Arc::new(models::traffic_signal(lit).to_slice_sheet())).collect();
-    for spot in &layout.signals {
-        commands.spawn((
-            dynamic_stack(&mut images, signal_frames.clone(), spot.pos, spot.heading),
-            Signal { vertical: spot.vertical },
-        ));
-    }
-
-    for spot in &layout.parking {
-        spawn_civilian(&mut commands, &mut images, &car_art, &beam, &mut rng.0, spot.pos, spot.heading);
-    }
-}
+/// Models face +y in their sheets; facing south keeps them aligned with the street grid.
+pub const FACING_SOUTH: f32 = -std::f32::consts::FRAC_PI_2;
 
 /// Something the city bakes into one static stack.
-enum Piece {
+#[derive(Clone, Debug)]
+pub enum Piece {
     Building(BuildingSpot),
     Landmark(Landmark),
 }
 
 impl Piece {
-    /// The area its model covers, its solid footprint, the model, and the
-    /// voxels of its blinking warning lights.
-    fn model(self) -> (Rect, Rect, crate::stacking::sheet::VoxelModel, Vec<[i32; 3]>) {
+    /// Every building and landmark of the city, Vera's shop included.
+    pub fn all(layout: &CityLayout) -> Vec<Piece> {
+        let mut pieces: Vec<Piece> = layout.buildings.iter().cloned().map(Piece::Building).collect();
+        // Vera's shop.
+        pieces.push(Piece::Building(BuildingSpot {
+            rect: layout.garage_rect,
+            floors: 4,
+            seed: 7,
+            district: District::LanternMile,
+            kind: BuildingKind::Block,
+        }));
+        pieces.extend(layout.landmarks.iter().cloned().map(Piece::Landmark));
+        pieces
+    }
+
+    /// The area its model covers; its middle is the stack's ground point.
+    pub fn art_rect(&self) -> Rect {
+        match self {
+            Piece::Building(b) => b.rect,
+            Piece::Landmark(l) => l.art_rect(),
+        }
+    }
+
+    /// Its solid footprint.
+    pub fn footprint(&self) -> Rect {
+        match self {
+            Piece::Building(b) => b.rect,
+            Piece::Landmark(l) => l.rect,
+        }
+    }
+
+    /// The model and the voxels of its blinking warning lights.
+    pub fn model(&self) -> (crate::stacking::sheet::VoxelModel, Vec<[i32; 3]>) {
+        let size = self.art_rect().size() * PPU;
         match self {
             Piece::Building(b) => {
-                let size = b.rect.size() * PPU;
                 let mut rng = Rng::new(b.seed);
                 let model = match b.kind {
                     BuildingKind::Block => models::building(size.x as usize, size.y as usize, b.floors, b.district, &mut rng),
                     BuildingKind::Containers => models::containers(size.x as usize, size.y as usize, b.floors, &mut rng),
                 };
-                (b.rect, b.rect, model, Vec::new())
+                (model, Vec::new())
             }
-            Piece::Landmark(l) => {
-                let art = l.art_rect();
-                let size = art.size() * PPU;
-                let (model, lights) = models::landmark(l.kind, size.x as usize, size.y as usize, l.seed);
-                (art, l.rect, model, lights)
-            }
+            Piece::Landmark(l) => models::landmark(l.kind, size.x as usize, size.y as usize, l.seed),
         }
     }
 }
@@ -366,11 +268,11 @@ fn announce_district(
 }
 
 /// A stack standing at `pos`, mirrored in the wet street around it.
-fn mirrored(sheet: &SliceSheet, heading: f32, pos: Vec2) -> StackImage {
+pub fn mirrored(sheet: &SliceSheet, heading: f32, pos: Vec2) -> StackImage {
     textures::wet_reflection(&rasterize_reflection(sheet, stack_params(heading)), projection::to_screen(pos), textures::wetness)
 }
 
-fn reflection(images: &mut Assets<Image>, mirror: &StackImage, pos: Vec2) -> impl Bundle + use<> {
+pub fn reflection(images: &mut Assets<Image>, mirror: &StackImage, pos: Vec2) -> impl Bundle + use<> {
     let (image, anchor) = upload(images, mirror);
     (WorldPos(pos), Depth::Fixed(z::REFLECTION), Sprite::from_image(image), anchor, Transform::default())
 }
@@ -453,6 +355,7 @@ mod tests {
 
     #[test]
     fn beacon_spots_land_on_the_light_voxel_as_drawn() {
+        use crate::stacking::render::draw_static;
         use crate::stacking::sheet::{Voxel, VoxelModel};
         let facing_south = -std::f32::consts::FRAC_PI_2;
         for v in [[5, 25, 12], [30, 4, 18], [20, 15, 0]] {

@@ -338,6 +338,26 @@ fn damage_cars(mut impacts: MessageReader<CarImpact>, mut cars: Query<&mut Car>)
 }
 
 const TRAFFIC_TARGET: usize = 18;
+/// New traffic appears this far from the player: off screen, yet close.
+const TRAFFIC_SPAWN: std::ops::Range<f32> = 300.0..600.0;
+/// Road lines and blocks this many either side of the player's are tried for
+/// new traffic: enough to reach the whole spawn ring, however big the city.
+const TRAFFIC_REACH: i32 = 4;
+
+/// A lane point mid-block where new traffic might start, near `center`: a
+/// road line and a block within reach of the center's, every one alike.
+/// Returns the direction, the road line and the point.
+pub fn traffic_candidate(rng: &mut crate::util::rng::Rng, center: Vec2) -> (Dir, i32, Vec2) {
+    let dir = *rng.pick(&Dir::ALL);
+    // A north/south road runs on an x line; an east/west one on a y line.
+    let (across, along) = if dir.is_vertical() { (center.x, center.y) } else { (center.y, center.x) };
+    let near = layout::nearest_line(across);
+    let road = rng.range_i32((near - TRAFFIC_REACH).max(0), (near + TRAFFIC_REACH).min(GRID));
+    let here = ((along / BLOCK).floor() as i32).clamp(0, GRID - 1);
+    let block = rng.range_i32((here - TRAFFIC_REACH).max(0), (here + TRAFFIC_REACH).min(GRID - 1)) as f32;
+    let along = block * BLOCK + rng.range_f32(ROAD_HALF + 20.0, BLOCK - ROAD_HALF - 20.0);
+    (dir, road, lane_point(dir, road, along))
+}
 
 #[allow(clippy::too_many_arguments)]
 fn maintain_traffic(
@@ -362,13 +382,9 @@ fn maintain_traffic(
     // A few per frame at most, placed off-screen on a lane mid-block.
     for _ in 0..TRAFFIC_TARGET.saturating_sub(count).min(2) {
         let rng = &mut rng.0;
-        let dir = *rng.pick(&Dir::ALL);
-        let road = rng.range_i32(0, GRID);
-        let block = rng.range_i32(0, GRID - 1) as f32;
-        let along = block * BLOCK + rng.range_f32(ROAD_HALF + 20.0, BLOCK - ROAD_HALF - 20.0);
-        let pos = lane_point(dir, road, along);
+        let (dir, road, pos) = traffic_candidate(rng, player);
         let dist = pos.distance(player);
-        if !(300.0..600.0).contains(&dist) || all_cars.iter().any(|p| p.0.distance(pos) < 50.0) {
+        if !TRAFFIC_SPAWN.contains(&dist) || all_cars.iter().any(|p| p.0.distance(pos) < 50.0) {
             continue;
         }
         let route = Route::new(dir, road, pos);
@@ -405,6 +421,39 @@ fn update_headlights(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::rng::Rng;
+
+    #[test]
+    fn new_traffic_is_tried_all_around_the_player_and_only_near_them() {
+        let mut rng = Rng::new(3);
+        for center in [Vec2::new(800.0, 800.0), Vec2::new(20.0, 30.0), Vec2::new(1500.0, 200.0), Vec2::new(700.0, -60.0)] {
+            let mut hits = 0;
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..4000 {
+                let (dir, road, pos) = traffic_candidate(&mut rng, center);
+                assert!(on_grid(road) && layout::on_road(pos), "{pos} off the roads");
+                assert_eq!(pos, lane_point(dir, road, if dir.is_vertical() { pos.y } else { pos.x }));
+                if TRAFFIC_SPAWN.contains(&pos.distance(center)) {
+                    hits += 1;
+                    seen.insert((dir.is_vertical(), road));
+                }
+            }
+            // Most tries land in the ring (the whole-city lottery did far worse).
+            assert!(hits > 4000 / 5, "{center}: {hits} of 4000 in the ring");
+            // Every road through the ring is tried: the reach covers the ring.
+            for road in 0..=GRID {
+                let c = road as f32 * BLOCK;
+                for (vertical, across) in [(true, center.x), (false, center.y)] {
+                    if (c - across).abs() + layout::LANE < TRAFFIC_SPAWN.end - 60.0 {
+                        assert!(seen.contains(&(vertical, road)), "{center}: road {road} (vertical {vertical}) never tried");
+                    }
+                }
+            }
+        }
+        // The reach spans the ring across and along the roads.
+        assert!(TRAFFIC_REACH as f32 * BLOCK - BLOCK / 2.0 >= TRAFFIC_SPAWN.end);
+        assert!(TRAFFIC_REACH as f32 * BLOCK >= TRAFFIC_SPAWN.end);
+    }
 
     #[test]
     fn two_beams_start_at_the_two_headlights() {

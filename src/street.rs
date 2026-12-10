@@ -7,6 +7,7 @@ use crate::city::layout::{BLOCK, GRID, ROAD_HALF};
 use crate::game::{GameRng, GameSet, dt};
 use crate::player::{Fleeing, Gait, Player, PersonArt};
 use crate::stacking::render::{DynamicStack, Heading, WorldPos, dynamic_stack};
+use crate::util::rng::Rng;
 use crate::vehicle::CarImpact;
 
 /// Sidewalk walking line, measured from the road center line.
@@ -16,6 +17,18 @@ const SPAWN_RADIUS: f32 = 400.0;
 const DESPAWN_RADIUS: f32 = 600.0;
 /// New walkers appear at least this far from the player, out of view.
 const SPAWN_MIN: f32 = 230.0;
+/// Blocks this many either side of the player's are tried for new walkers:
+/// enough to reach `SPAWN_RADIUS`, however big the city.
+const SPAWN_REACH: i32 = 3;
+
+/// A block near `center` whose sidewalk a new walker might start on: one
+/// within reach of the center's block, on the grid, every one alike.
+pub fn spawn_block(rng: &mut Rng, center: Vec2) -> IVec2 {
+    let here = (center / BLOCK).floor().as_ivec2();
+    let pick = |rng: &mut Rng, c: i32| rng.range_i32((c - SPAWN_REACH).max(0), (c + SPAWN_REACH).min(GRID - 1));
+    let x = pick(rng, here.x.clamp(0, GRID - 1));
+    IVec2::new(x, pick(rng, here.y.clamp(0, GRID - 1)))
+}
 
 pub struct StreetPlugin;
 
@@ -134,7 +147,7 @@ fn keep_population(
     let rng = &mut rng.0;
     for _ in alive..POPULATION {
         for _attempt in 0..6 {
-            let block = IVec2::new(rng.range_i32(0, GRID), rng.range_i32(0, GRID));
+            let block = spawn_block(rng, center);
             let rect = ring(block);
             let t = rng.range_f32(0.0, 2.0 * (rect.width() + rect.height()));
             let (pos, dir) = ring_point(rect, t);
@@ -172,6 +185,30 @@ mod tests {
             assert!(p.distance(last) < perimeter / 400.0 + 0.01, "jump at step {i}");
             assert!((dir.length() - 1.0).abs() < 1e-5);
             last = p;
+        }
+    }
+
+    #[test]
+    fn new_walkers_are_tried_on_every_sidewalk_near_the_player_and_only_there() {
+        let mut rng = Rng::new(9);
+        for center in [Vec2::new(800.0, 800.0), Vec2::new(10.0, 10.0), Vec2::new(1580.0, 900.0), Vec2::new(700.0, -60.0)] {
+            let mut tried = std::collections::HashSet::new();
+            for _ in 0..3000 {
+                let block = spawn_block(&mut rng, center);
+                assert!(block.cmpge(IVec2::ZERO).all() && block.cmplt(IVec2::splat(GRID)).all(), "{block} off the grid");
+                tried.insert(block);
+            }
+            // Every block with a stretch of sidewalk within the spawn radius is tried.
+            for bx in 0..GRID {
+                for by in 0..GRID {
+                    let rect = ring(IVec2::new(bx, by));
+                    let near = (0..200).any(|i| ring_point(rect, i as f32 * 4.0).0.distance(center) <= SPAWN_RADIUS);
+                    if near {
+                        assert!(tried.contains(&IVec2::new(bx, by)), "{center}: block {bx},{by} never tried");
+                    }
+                }
+            }
+            assert!(tried.len() <= ((2 * SPAWN_REACH + 1) * (2 * SPAWN_REACH + 1)) as usize);
         }
     }
 

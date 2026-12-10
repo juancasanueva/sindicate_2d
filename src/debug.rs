@@ -5,7 +5,8 @@
 //!   `SINDICATE_SHOT_AT` seconds (default 4) and quits.
 //! - `SINDICATE_DEMO=drive` gets into the nearest car and drives in a circle.
 //! - `SINDICATE_DEMO=sort` stands people around one tall building: magenta ones behind it (must be hidden), uniformed ones in front.
-//! - `SINDICATE_DEMO=sortall` puts a person every 3 units along every sidewalk (`SINDICATE_SORT_RUN=1` makes them run).
+//! - `SINDICATE_DEMO=sortall` puts a person every 3 units along every sidewalk (`SINDICATE_SORT_RUN=1` makes them run),
+//!   then walks the player across the whole city, row by row, so every chunk is streamed in and checked on the way.
 //! - `SINDICATE_ZCHECK=1` logs every sprite drawn over a building that should hide it.
 //! - `SINDICATE_DEMO=shoot` fires at the nearest bystander until the police turn up.
 //! - `SINDICATE_DEMO=wreck` damages the parked cars nearby: dents, smoke, and one that burns and blows up.
@@ -27,6 +28,9 @@
 //!   `SINDICATE_SPOT=glasshill|kettle|lantern|docks|cranes|mast|hall|tower|cut` stays at one, for captures.
 //! - `SINDICATE_DEMO=map` raises the heat (so police are out), then presses M to open the full-screen map (logged).
 //! - `SINDICATE_DEMO=cheats` types each cheat code in turn and logs what it did.
+//! - `SINDICATE_DEMO=stream` gets into a car and drives it at top speed round the whole city and
+//!   back, logging chunk loads and unloads, streaming totals and frame times, then quits.
+//!   `SINDICATE_ZOOM_OUT=1` zooms all the way out first (the widest view streaming must cover).
 //! - `SINDICATE_DEMO=escape` takes Vera's first job, steals a parked car in sight of a patrol
 //!   cruiser (one star), drives round corners out of its sight, waits for the heat to cool and
 //!   delivers the car to Vera (logged: heat, the cruiser heading for the last known spot, paid).
@@ -58,7 +62,10 @@ impl Plugin for DebugPlugin {
             app.add_systems(Update, zcheck.after(GameSet::Present));
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("sortall") {
-            app.add_systems(PostStartup, demo_sort_all);
+            app.add_systems(PostStartup, demo_sort_all).add_systems(Update, sweep_city.before(GameSet::Input));
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("stream") {
+            app.add_systems(Update, demo_stream.before(GameSet::Input));
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("sort") {
             app.add_systems(PostStartup, demo_sort);
@@ -1379,15 +1386,18 @@ fn demo_sort(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     art: Res<crate::player::PersonArt>,
-    buildings: Query<&crate::city::Building>,
+    city: Res<crate::city::City>,
     player: Single<&mut WorldPos, With<Player>>,
 ) {
-    // The tallest building near the middle of the city.
+    // The tallest building near the middle of the city (from the layout: its
+    // sprite is only drawn once the camera gets there).
     let middle = Vec2::splat(800.0);
-    let Some(building) = buildings
+    let Some(building) = city
+        .0
+        .buildings
         .iter()
         .filter(|b| b.rect.center().distance(middle) < 450.0)
-        .max_by(|a, b| a.screen_rect.height().total_cmp(&b.screen_rect.height()))
+        .max_by(|a, b| a.floors.cmp(&b.floors).then(a.rect.height().total_cmp(&b.rect.height())))
     else {
         return;
     };
@@ -1423,6 +1433,187 @@ fn demo_sort(
     player.into_inner().0 = Vec2::new(c.x - 60.0, rect.min.y - 60.0);
 }
 
+
+/// Path of the sortall sweep: along every other east/west road, back and forth.
+fn sweep_path() -> Vec<Vec2> {
+    use crate::city::layout::{BLOCK, GRID};
+    let mut path = Vec::new();
+    for (k, line) in [9, 7, 5, 3, 1, 0].into_iter().enumerate() {
+        let (a, b) = if k % 2 == 0 { (0, GRID) } else { (GRID, 0) };
+        path.push(Vec2::new(a as f32, line as f32) * BLOCK);
+        path.push(Vec2::new(b as f32, line as f32) * BLOCK);
+    }
+    path
+}
+
+/// The point `distance` along a path of straight legs, and the leg's direction;
+/// `None` past its end.
+fn along_path(path: &[Vec2], mut distance: f32) -> Option<(Vec2, Vec2)> {
+    for leg in path.windows(2) {
+        let length = leg[0].distance(leg[1]);
+        if distance <= length {
+            let dir = (leg[1] - leg[0]).normalize_or_zero();
+            return Some((leg[0] + dir * distance, dir));
+        }
+        distance -= length;
+    }
+    None
+}
+
+/// Seconds the sortall sweep takes, starting a second in.
+const SWEEP_SECS: f32 = 30.0;
+
+/// Walks the player across the whole city for the sortall check, so every
+/// part of it is streamed in (and `zcheck`ed) on the way.
+fn sweep_city(
+    time: Res<Time>,
+    mut done: Local<bool>,
+    mut dialogue: ResMut<crate::story::Dialogue>,
+    mut heat: ResMut<crate::crime::Heat>,
+    streamer: Res<crate::city::stream::Streamer>,
+    player: Single<&mut WorldPos, With<Player>>,
+) {
+    heat.level = 0.0;
+    while dialogue.line().is_some() {
+        dialogue.advance();
+    }
+    let now = time.elapsed_secs();
+    if *done || now < 1.0 {
+        return;
+    }
+    let path = sweep_path();
+    let length: f32 = path.windows(2).map(|l| l[0].distance(l[1])).sum();
+    match along_path(&path, (now - 1.0) / SWEEP_SECS * length) {
+        Some((at, _)) => player.into_inner().0 = at,
+        None => {
+            *done = true;
+            let stats = streamer.stats;
+            info!("sortall: swept the city in {SWEEP_SECS} s; chunks loaded {} unloaded {} (late {}), {} loaded now", stats.loads, stats.unloads, stats.late, stats.loaded);
+        }
+    }
+}
+
+/// A car's top speed, for the stream demo's drive.
+const STREAM_SPEED: f32 = 250.0;
+
+#[derive(Default)]
+struct StreamDrive {
+    step: u32,
+    path: Vec<Vec2>,
+    driven: f32,
+    started: f32,
+    logged: f32,
+    /// Real frame times while driving: the slowest in this log window and overall.
+    window_max: f32,
+    worst: f32,
+    frames: u32,
+    slow: u32,
+    total: f32,
+}
+
+/// Gets in a car and drives it at top speed round the whole city and back:
+/// west to the edge, north, east along the top, down the east side, west
+/// along the quay and back to the start. Logs streaming and frame times.
+#[allow(clippy::too_many_arguments)]
+fn demo_stream(
+    time: Res<Time>,
+    real: Res<Time<bevy::time::Real>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut drive: Local<StreamDrive>,
+    mut dialogue: ResMut<crate::story::Dialogue>,
+    mut heat: ResMut<crate::crime::Heat>,
+    (city, streamer): (Res<crate::city::City>, Res<crate::city::stream::Streamer>),
+    (mut exit, mut wheel): (MessageWriter<AppExit>, MessageWriter<bevy::input::mouse::MouseWheel>),
+    window: Single<Entity, With<Window>>,
+    player: Single<(&Player, &mut WorldPos)>,
+    mut cars: Query<&mut Car, Without<Player>>,
+) {
+    use crate::city::layout::BLOCK;
+    let now = time.elapsed_secs();
+    let (player, mut pos) = player.into_inner();
+    keys.release(KeyCode::KeyE);
+    heat.level = 0.0;
+    while dialogue.line().is_some() {
+        dialogue.advance();
+    }
+    match (drive.step, player.driving) {
+        (0, None) if now > 0.5 => {
+            let nearest = cars.iter().map(|c| c.state.pos).min_by(|a, b| a.distance(pos.0).total_cmp(&b.distance(pos.0)));
+            if let Some(at) = nearest {
+                pos.0 = at + Vec2::new(0.0, -12.0);
+                keys.press(KeyCode::KeyE);
+                drive.step = 1;
+            }
+            if std::env::var("SINDICATE_ZOOM_OUT").is_ok() {
+                use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+                for _ in 0..3 {
+                    wheel.write(MouseWheel { unit: MouseScrollUnit::Line, x: 0.0, y: -1.0, window: *window, phase: bevy::input::touch::TouchPhase::Moved });
+                }
+                info!("stream demo: zoomed all the way out");
+            }
+        }
+        (1, Some(_)) => {
+            let p = |x: f32, y: f32| Vec2::new(x, y) * BLOCK;
+            let start = Vec2::new(city.0.garage_drop.x, 3.0 * BLOCK);
+            drive.path = vec![start, p(0.0, 3.0), p(0.0, 9.0), p(9.0, 9.0), p(9.0, 0.0), p(0.0, 0.0), p(0.0, 3.0), start];
+            drive.started = now;
+            drive.logged = now;
+            let length: f32 = drive.path.windows(2).map(|l| l[0].distance(l[1])).sum();
+            let s = streamer.stats;
+            info!(
+                "stream demo: driving {length:.0} units at {STREAM_SPEED} from {start:.0}; {} chunks loaded, {} baking, {} entities (first frame: {} chunks in {:.0} ms)",
+                s.loaded, s.baking, s.entities, s.first_chunks, s.first_ms
+            );
+            drive.step = 2;
+        }
+        (2, Some(entity)) => {
+            let frame = real.delta_secs() * 1000.0;
+            drive.window_max = drive.window_max.max(frame);
+            drive.worst = drive.worst.max(frame);
+            drive.frames += 1;
+            drive.total += frame;
+            drive.slow += u32::from(frame > 1000.0 / 30.0);
+            drive.driven += STREAM_SPEED * time.delta_secs();
+            let Ok(mut car) = cars.get_mut(entity) else { return };
+            car.health = 100.0;
+            let s = streamer.stats;
+            match along_path(&drive.path, drive.driven) {
+                Some((at, dir)) => {
+                    car.state = crate::vehicle::physics::CarState { pos: at, heading: dir.to_angle(), vel: dir * STREAM_SPEED };
+                    if now - drive.logged >= 1.0 {
+                        drive.logged = now;
+                        info!(
+                            "stream demo t={now:.1}: at {at:.0}; chunks loaded {} baking {} entities {}; loads {} unloads {} late {}; slowest bake {:.0} ms; slowest frame this second {:.1} ms",
+                            s.loaded, s.baking, s.entities, s.loads, s.unloads, s.late, s.slowest_bake_ms, drive.window_max
+                        );
+                        drive.window_max = 0.0;
+                    }
+                }
+                None => {
+                    info!(
+                        "stream demo: done in {:.1} s; loads {} unloads {} late {}; {} chunks loaded, {} entities; frames {} mean {:.1} ms, slowest {:.1} ms, over 33 ms {}",
+                        now - drive.started,
+                        s.loads,
+                        s.unloads,
+                        s.late,
+                        s.loaded,
+                        s.entities,
+                        drive.frames,
+                        drive.total / drive.frames.max(1) as f32,
+                        drive.worst,
+                        drive.slow
+                    );
+                    drive.started = now;
+                    drive.step = 3;
+                }
+            }
+        }
+        (3, _) if now > drive.started + 0.5 => {
+            exit.write(AppExit::Success);
+        }
+        _ => {}
+    }
+}
 
 type Checked<'a> = (Entity, &'a WorldPos, &'a crate::stacking::render::Depth, &'a Transform, Option<&'a Name>);
 

@@ -36,6 +36,9 @@ pub enum GameSet {
 #[derive(Resource)]
 pub struct GameRng(pub Rng);
 
+/// The seed of the game's dice.
+pub const GAME_SEED: u64 = 0x5EED_CAFE;
+
 /// Frame time, clamped so a hitch never tunnels cars through walls.
 pub fn dt(time: &Time) -> f32 {
     time.delta_secs().min(1.0 / 30.0)
@@ -46,7 +49,7 @@ pub struct GamePlugin;
 impl Plugin for GamePlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(ClearColor(Color::srgb_u8(12, 13, 22)))
-            .insert_resource(GameRng(Rng::new(0x5EED_CAFE)))
+            .insert_resource(GameRng(Rng::new(GAME_SEED)))
             .configure_sets(
                 Update,
                 (GameSet::Input, GameSet::Ai, GameSet::Physics, GameSet::Rules, GameSet::Present).chain(),

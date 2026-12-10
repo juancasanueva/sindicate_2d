@@ -16,6 +16,8 @@ use crate::vehicle::Car;
 
 const MIN_ZOOM: u32 = 1;
 const MAX_ZOOM: u32 = 3;
+/// How far ahead of a moving car the camera looks, in world units.
+pub const LEAD_MAX: f32 = 80.0;
 
 pub struct CameraPlugin;
 
@@ -104,7 +106,7 @@ fn follow(
     let (player, pos) = player.into_inner();
     let (mut camera, mut transform) = camera.into_inner();
     let velocity = player.driving.and_then(|e| cars.get(e).ok()).map_or(Vec2::ZERO, |c| c.state.vel);
-    let target = pos.0 + (velocity * 0.4).clamp_length_max(80.0);
+    let target = pos.0 + (velocity * 0.4).clamp_length_max(LEAD_MAX);
     let blend = 1.0 - (-5.0 * dt(&time)).exp();
     camera.focus = camera.focus.lerp(target, blend);
     // Whole pixels keep the pixel grid aligned at any integer zoom.

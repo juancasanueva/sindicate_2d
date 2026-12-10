@@ -83,9 +83,13 @@ All art is procedural: voxel models (`src/art/models.rs`) are cut into **slice s
 `src/stacking/raster.rs` draws a stack on the CPU. Each slice is turned by the same angle, squashed by the camera tilt (`SQUASH = 0.6`), and lifted 1 px above the one below. Sampling is nearest neighbor and maps backwards, so turned slices have no holes. The outline is drawn once on the finished stack.
 The result is an ordinary Bevy `Image` on an ordinary `Sprite`, sorted by the point where the object touches the ground:
 
-- Things that never turn (buildings, lamps, palms, street furniture) are baked once at startup, on all cores.
+- Things that never turn (buildings, lamps, palms, street furniture) are baked once, when the part of the city they stand in is streamed in (below).
 - Cars, people and traffic signals are redrawn into a fixed-size buffer whenever their heading changes by 2 degrees or their frame changes (walk cycle, lying down, siren, signal light).
 - A single depth per sprite can't order things beside a big building. Every sprite whose screen box overlaps a building is drawn over it only if it stands past the building's south or east wall, and under it otherwise, side corners included. Alleys inside a block are walled off, so nobody stands between buildings.
+
+### Streaming
+
+The city's layout (roads, building rects, walls, water, districts) is plain data kept whole; only what is drawn exists near the camera (`src/city/stream.rs`). The screen plane is cut into 256-pixel chunks, and every static thing (building, landmark, barge, lamp, prop, signal, and the ground tile under the chunk) belongs to the chunk its ground point falls in. Chunks around the view, grown by how far any sprite or reflection reaches from its ground point (the radio mast is the tallest), must be up every frame; chunks one chunk further out are baked ahead on background threads and uploaded when ready; chunks well past that are despawned and their images freed. A needed chunk that is not ready yet is drawn on the spot on every core, so nothing is ever missing on screen. Startup only draws the chunks of the first view. Parked cars come and go with their spots' distance to the player, beyond what the camera shows (`parked.rs`); traffic and pedestrians are spawned in a ring around the player. The minimap and the full map are still drawn whole from the layout at startup.
 
 The camera is turned 45 degrees, so streets run diagonally. A world point is rotated by the camera yaw, scaled by `PPU = 2` (art has two voxels per world unit), and its vertical axis squashed: `screen = round(c.x, c.y * SQUASH)`. Physics, AI and collisions stay in world units. The camera uses integer zoom and nearest filtering, so everything stays pixel-crisp. Bloom picks up lamps, neon, headlights and muzzle flashes, and a light color grade lifts saturation.
 
@@ -95,7 +99,7 @@ The camera is turned 45 degrees, so streets run diagonally. A world point is rot
 | --- | --- |
 | `src/stacking/` | Slice sheets, rasterizer, Bevy glue (`WorldPos`, `Heading`, `DynamicStack`) |
 | `src/art/` | Procedural voxel models and textures (ground, light pools, beams) |
-| `src/city/` | Seeded road grid, districts and their building rules, landmarks, the quay and the Cut, lamps, props, signals and their cycle, parking (`layout.rs` is pure data); spawning, blinking warning lights, the district banner |
+| `src/city/` | Seeded road grid, districts and their building rules, landmarks, the quay and the Cut, lamps, props, signals and their cycle, parking (`layout.rs` is pure data); chunk streaming of everything drawn (`stream.rs`), parked cars around the player (`parked.rs`), blinking warning lights, the district banner |
 | `src/vehicle/` | Arcade physics (`physics.rs`), traffic, stop lines and police driving (`ai.rs`), car systems, cars sinking in the Cut (`water.rs`) |
 | `src/street.rs` | Pedestrians on sidewalk loops, panic |
 | `src/combat/` | Hitscan (`ray.rs`), shooting, knockdowns and thrown bodies, health, officers on foot (`police.rs`), weapons, pickups and caches (`weapons.rs`), rockets and grenades (`explosives.rs`) |
@@ -111,13 +115,15 @@ The camera is turned 45 degrees, so streets run diagonally. A world point is rot
 ## Checks
 
 ```sh
-cargo test       # stacking, physics, AI routing and stop lines, police sight, last known position and search, quiet thefts, heat cooling, layout, districts, landmarks, water, sinking and swimming, projection, hitscan, sound, radio loops, GPS, the map, cheat codes, roadblocks, searchlight, rockets, grenades, caches, thrown bodies, contacts and job chains, every job's state machine
+cargo test       # chunk of a point, chunks needed and kept for a view, ground tiles without seams, every static thing in exactly one chunk, the cover past the tallest sprite, parked cars and traffic and pedestrians spawned around the player, stacking, physics, AI routing and stop lines, police sight, last known position and search, quiet thefts, heat cooling, layout, districts, landmarks, water, sinking and swimming, projection, hitscan, sound, radio loops, GPS, the map, cheat codes, roadblocks, searchlight, rockets, grenades, caches, thrown bodies, contacts and job chains, every job's state machine
 cargo clippy --all-targets
 SINDICATE_SCREENSHOT=shot.png cargo run                         # renders offscreen, saves, quits
 SINDICATE_DEMO=drive SINDICATE_SHOT_AT=6 SINDICATE_SCREENSHOT=shot.png cargo run   # steal a car, drive in circles
 SINDICATE_DEMO=shoot SINDICATE_SHOT_AT=14 SINDICATE_SCREENSHOT=shot.png cargo run  # gunfight with the police
 SINDICATE_DEMO=sort SINDICATE_SHOT_AT=2 SINDICATE_SCREENSHOT=shot.png cargo run    # people around one building, to check occlusion
-SINDICATE_ZCHECK=1 SINDICATE_DEMO=sortall SINDICATE_SORT_RUN=1 cargo run   # crowd everywhere; logs anyone drawn over a building that should hide them
+SINDICATE_ZCHECK=1 SINDICATE_DEMO=sortall SINDICATE_SORT_RUN=1 cargo run   # crowd everywhere, the player swept across the city; logs anyone drawn over a building that should hide them
+SINDICATE_DEMO=stream cargo run                                          # drive round the whole city and back at top speed; logs chunk loads, unloads, late chunks and frame times, then quits
+SINDICATE_DEMO=stream SINDICATE_ZOOM_OUT=1 SINDICATE_SHOT_AT=12 SINDICATE_SCREENSHOT=shot.png cargo run   # the same, zoomed all the way out, captured mid-drive
 SINDICATE_WINDOW=1280x1010 cargo run                                     # open a window of that size
 SINDICATE_DEMO=wreck SINDICATE_SHOT_AT=4.6 SINDICATE_SCREENSHOT=shot.png cargo run   # dents, smoke, a car burning and blowing up
 SINDICATE_DEMO=boxin cargo run                                           # sit in a car while wanted; the police box you in
