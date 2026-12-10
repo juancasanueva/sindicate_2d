@@ -5,8 +5,20 @@ use bevy::prelude::*;
 
 use crate::art::textures;
 use crate::camera::View;
-use crate::game::{GameRng, GameSet, dt};
+use crate::game::{GameSet, dt};
 use crate::projection::{from_screen, z};
+use crate::util::rng::Rng;
+
+/// Randomness for looks only (rain, glints, splashes, bubbles), kept apart
+/// from `GameRng` so what the camera sees never changes how the game plays.
+#[derive(Resource)]
+pub struct CosmeticRng(pub Rng);
+
+impl Default for CosmeticRng {
+    fn default() -> Self {
+        Self(Rng::new(0xD12F_7A1E))
+    }
+}
 
 const DROPS: usize = 520;
 /// Screen pixels per second; slanted by the wind.
@@ -20,7 +32,7 @@ pub struct WeatherPlugin;
 
 impl Plugin for WeatherPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, spawn_rain).add_systems(Update, (rain, ripple, glint_water).in_set(GameSet::Present));
+        app.init_resource::<CosmeticRng>().add_systems(Startup, spawn_rain).add_systems(Update, (rain, ripple, glint_water).in_set(GameSet::Present));
     }
 }
 
@@ -66,7 +78,7 @@ fn glint_water(
     mut commands: Commands,
     time: Res<Time>,
     view: Res<View>,
-    mut rng: ResMut<GameRng>,
+    mut rng: ResMut<CosmeticRng>,
     mut glints: Query<(Entity, &mut Glint, &mut Sprite)>,
 ) {
     let dt = dt(&time);
@@ -106,7 +118,7 @@ fn glint_water(
 const DROP_COLOR: Color = Color::srgba(0.62, 0.72, 0.95, 0.45);
 const SPLASH_COLOR: Color = Color::srgba(0.7, 0.8, 1.0, 0.55);
 
-fn spawn_rain(mut commands: Commands, mut images: ResMut<Assets<Image>>, mut rng: ResMut<GameRng>) {
+fn spawn_rain(mut commands: Commands, mut images: ResMut<Assets<Image>>, mut rng: ResMut<CosmeticRng>) {
     let frames = RIPPLE_RADII.iter().map(|&r| images.add(textures::ripple(r).to_image())).collect();
     commands.insert_resource(RippleFrames(frames));
     for _ in 0..DROPS {
@@ -127,7 +139,7 @@ fn rain(
     time: Res<Time>,
     view: Res<View>,
     frames: Res<RippleFrames>,
-    mut rng: ResMut<GameRng>,
+    mut rng: ResMut<CosmeticRng>,
     mut drops: Query<(&mut Drop, &mut Transform), Without<Splash>>,
     mut splashes: Query<(Entity, &mut Splash)>,
 ) {
@@ -192,6 +204,7 @@ fn ripple_frame(age: f32) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::GameRng;
 
     #[test]
     fn glints_fade_in_and_out() {
@@ -208,5 +221,29 @@ mod tests {
         assert!(frames.windows(2).all(|w| w[0] <= w[1]));
         assert_eq!(*frames.last().unwrap(), RIPPLE_RADII.len() - 1);
         assert_eq!(ripple_frame(RIPPLE_TIME), None);
+    }
+
+    #[test]
+    fn rain_and_glints_never_draw_from_the_game_rng() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.insert_resource(GameRng(Rng::new(5)));
+        world.init_resource::<CosmeticRng>();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(16));
+        world.insert_resource(time);
+        // Looking at the Cut: glints and rain on the water.
+        let over_water = crate::projection::to_screen(Vec2::new(700.0, crate::city::layout::QUAY_EDGE - 100.0));
+        world.insert_resource(View { center: over_water, size: Vec2::new(320.0, 200.0) });
+        world.insert_resource(RippleFrames(vec![Handle::default(); RIPPLE_RADII.len()]));
+        for _ in 0..40 {
+            world.spawn((Drop { offset: Vec2::ZERO, ttl: 0.0 }, Transform::default()));
+        }
+        world.run_system_once(glint_water).unwrap();
+        world.run_system_once(rain).unwrap();
+        let glints = world.query::<&Glint>().iter(&world).count();
+        let rings = world.query::<&Ripple>().iter(&world).count();
+        assert!(glints > 0 && rings > 0, "glints {glints}, rings {rings}: the water paths ran");
+        assert_eq!(world.resource_mut::<GameRng>().0.next_u64(), Rng::new(5).next_u64(), "looks drew from the game's dice");
     }
 }

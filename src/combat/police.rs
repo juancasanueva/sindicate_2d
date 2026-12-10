@@ -139,7 +139,7 @@ pub(super) fn officers_act(
         };
         if distance > STAND_OFF || (blind && distance > 12.0) {
             // Out of sight, they go round the blocks along the roads.
-            let goal = if blind { crate::vehicle::ai::police_target(pos.0, target.0) } else { target.0 };
+            let goal = if blind { crate::vehicle::ai::foot_target(pos.0, target.0) } else { target.0 };
             let way = (goal - pos.0).normalize_or_zero();
             let mut next = pos.0 + way * WALK * dt;
             // On foot, the water's edge stops them too.

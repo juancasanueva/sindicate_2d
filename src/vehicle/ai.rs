@@ -6,7 +6,7 @@ use std::f32::consts::{PI, TAU};
 use bevy::math::Vec2;
 
 use super::physics::{CarInput, CarState};
-use crate::city::layout::{BLOCK, Dir, GRID, Light, ROAD_HALF, ashore, lane_point, nearest_line, on_grid};
+use crate::city::layout::{BLOCK, Dir, GRID, Light, QUAY_EDGE, ROAD_HALF, ashore, lane_point, nearest_line, on_grid};
 use crate::util::rng::Rng;
 
 pub fn wrap_angle(a: f32) -> f32 {
@@ -149,6 +149,27 @@ pub fn police_target(pos: Vec2, goal: Vec2) -> Vec2 {
     if pos.distance(goal) < 110.0 {
         return goal;
     }
+    grid_route(pos, goal).clamp(Vec2::ZERO, Vec2::splat(GRID as f32 * BLOCK))
+}
+
+/// How far from the water's edge a goal on foot stays (a person is 3 across).
+const FOOT_DRY: f32 = 6.0;
+
+/// Where someone on foot (an officer going round the blocks) heads to reach
+/// `goal` along the road grid. Unlike a car they may step onto the quay, but
+/// never into the Cut: a goal in the water is the quay above it.
+pub fn foot_target(pos: Vec2, goal: Vec2) -> Vec2 {
+    let goal = Vec2::new(goal.x, goal.y.max(QUAY_EDGE + FOOT_DRY));
+    if pos.distance(goal) < 110.0 {
+        return goal;
+    }
+    let next = grid_route(pos, goal);
+    if next == goal { goal } else { next.clamp(Vec2::ZERO, Vec2::splat(GRID as f32 * BLOCK)) }
+}
+
+/// The next point on the way from `pos` to `goal` along the road grid: a
+/// corner, or `goal` itself once it is along the road ahead.
+fn grid_route(pos: Vec2, goal: Vec2) -> Vec2 {
     let near_road = |c: f32| (c - nearest_line(c) as f32 * BLOCK).abs() <= ROAD_HALF + 8.0;
     let (on_v, on_h) = (near_road(pos.x), near_road(pos.y));
     let (pi, pj) = (nearest_line(pos.x), nearest_line(pos.y));
@@ -174,7 +195,6 @@ pub fn police_target(pos: Vec2, goal: Vec2) -> Vec2 {
         }
         (false, false) => goal,
     }
-    .clamp(Vec2::ZERO, Vec2::splat(GRID as f32 * BLOCK))
 }
 
 /// Police closer than this to the player's car stop routing and close in.
@@ -333,6 +353,34 @@ mod tests {
         for role in 0..4 {
             assert!(!is_water(police_goal(role, &me, &player).0), "role {role}");
         }
+    }
+
+    #[test]
+    fn people_on_foot_walk_onto_the_quay_but_never_into_the_water() {
+        use crate::city::layout::{QUAY_EDGE, is_water, on_quay};
+        let on_the_quay = Vec2::new(600.0, QUAY_EDGE + 12.0);
+        assert!(on_quay(on_the_quay));
+        // Close by, the goal is the player where they stand, not the road edge.
+        assert_eq!(foot_target(Vec2::new(620.0, -10.0), on_the_quay), on_the_quay);
+        // From blocks away, walking the route gets all the way there.
+        for from in [Vec2::new(600.0, 0.0), Vec2::new(900.0, 3.0 * BLOCK), Vec2::new(2.0 * BLOCK + 60.0, 2.0 * BLOCK + 60.0)] {
+            let mut p = from;
+            for _ in 0..4000 {
+                let goal = foot_target(p, on_the_quay);
+                assert!(!is_water(goal), "from {from}: aims into the water at {goal}");
+                p += (goal - p).clamp_length_max(1.0);
+            }
+            assert!(p.distance(on_the_quay) < 1.0, "from {from}: stopped at {p}");
+        }
+        // A swimmer: the goal is the dry quay above them.
+        let swimmer = Vec2::new(600.0, QUAY_EDGE - 40.0);
+        for from in [Vec2::new(600.0, 0.0), Vec2::new(620.0, -20.0), Vec2::new(900.0, 3.0 * BLOCK)] {
+            let goal = foot_target(from, swimmer);
+            assert!(!is_water(goal) && goal.y >= QUAY_EDGE + 3.0, "from {from}: {goal}");
+        }
+        assert!(on_quay(foot_target(Vec2::new(620.0, -20.0), swimmer)), "on the quay by the swimmer");
+        // Cars still stop at the road.
+        assert_eq!(police_target(Vec2::new(620.0, -10.0), on_the_quay), Vec2::new(600.0, -ROAD_HALF / 2.0));
     }
 
     #[test]

@@ -12,11 +12,11 @@ use crate::game::{GameRng, dt};
 use crate::hud::minimap::MapMarker;
 use crate::hud::{JobHud, Meter, Objective, Toast};
 use crate::jobs::Waypoint;
-use crate::player::{Gait, PersonArt, Player};
+use crate::player::{Gait, PersonArt, Player, climb_out_spot};
 use crate::stacking::render::{WorldPos, dynamic_stack};
 use crate::vehicle::ai::seek;
 use crate::city::FootWalls;
-use crate::city::layout::{BLOCK, Dir, lane_point, nearest_line};
+use crate::city::layout::{BLOCK, Dir, is_water, lane_point, nearest_line};
 use crate::vehicle::physics::{CarInput, circle_vs_rect};
 use crate::vehicle::{BeamImage, Car, CarArt, CarKind, PlayerDriven, spawn_car};
 
@@ -70,20 +70,23 @@ impl Phase {
 
 /// Where a crew of `crew` gets out of a car at `car` facing `forward`: by the
 /// doors first, then around the car; never inside a wall, in the water, or on
-/// top of each other.
+/// top of each other. A car out in the water lets the rest of its crew out
+/// where a swimmer would climb out, side by side along the quay.
 pub fn crew_spots(car: Vec2, forward: Vec2, crew: usize, walls: &FootWalls) -> Vec<Vec2> {
     let side = forward.perp();
     let doors = [side * 13.0, -side * 13.0, -forward * 17.0, forward * 17.0, side * 13.0 - forward * 12.0, -side * 13.0 - forward * 12.0];
-    let around = (0..16).map(|i| Vec2::from_angle(i as f32 * std::f32::consts::TAU / 16.0) * 20.0);
+    let around = (0..16).map(|i| car + Vec2::from_angle(i as f32 * std::f32::consts::TAU / 16.0) * 20.0);
+    let ashore = climb_out_spot(car);
+    let along_quay = (0..24).map(|i| ashore + Vec2::X * 9.0 * ((i + 1) / 2) as f32 * if i % 2 == 0 { 1.0 } else { -1.0 });
+    let fallback = is_water(car).then_some(along_quay).into_iter().flatten();
     let mut spots: Vec<Vec2> = Vec::new();
-    for offset in doors.into_iter().chain(around) {
-        let p = car + offset;
+    for p in doors.into_iter().map(|offset| car + offset).chain(around).chain(fallback) {
+        if spots.len() == crew {
+            break;
+        }
         let clear = walls.0.iter().all(|w| circle_vs_rect(p, 4.0, *w).is_none());
         if clear && spots.iter().all(|s| s.distance(p) > 8.0) {
             spots.push(p);
-        }
-        if spots.len() == crew {
-            break;
         }
     }
     spots
@@ -390,6 +393,25 @@ mod tests {
                 for p in spots {
                     assert!(!is_water(p), "car at {car} facing {forward}: crew in the water at {p}");
                     assert!(foot.0.iter().all(|w| circle_vs_rect(p, 3.0, *w).is_none()), "{p} in a wall");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_crew_from_a_car_far_out_in_the_water_climbs_out_onto_the_quay() {
+        use crate::city::CITY_SEED;
+        use crate::city::layout::{CityLayout, QUAY_EDGE, crane_rects, foot_walls, is_water};
+        let foot = FootWalls(foot_walls(&CityLayout::generate(CITY_SEED)));
+        let cars = crane_rects().into_iter().map(|c| Vec2::new(c.center().x, QUAY_EDGE - 60.0)).chain([Vec2::new(700.0, QUAY_EDGE - 80.0), Vec2::new(300.0, QUAY_EDGE - 2.0)]);
+        for car in cars {
+            for crew in 1..=4 {
+                let spots = crew_spots(car, Vec2::NEG_Y, crew, &foot);
+                assert_eq!(spots.len(), crew, "car at {car}: {} of {crew} out", spots.len());
+                for (i, p) in spots.iter().enumerate() {
+                    assert!(!is_water(*p), "car at {car}: crew in the water at {p}");
+                    assert!(foot.0.iter().all(|w| circle_vs_rect(*p, 3.0, *w).is_none()), "car at {car}: {p} in a wall");
+                    assert!(spots[i + 1..].iter().all(|q| q.distance(*p) > 8.0), "car at {car}: on top of each other");
                 }
             }
         }

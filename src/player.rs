@@ -285,22 +285,30 @@ fn enter_or_exit(
     mut offenses: MessageWriter<Offense>,
     mut panic: MessageWriter<Panic>,
     mut talk: MessageWriter<TalkTo>,
-    player: Single<(&mut Player, &mut WorldPos, &mut Visibility, Has<Swimming>)>,
+    player: Single<(Entity, &mut Player, &mut WorldPos, &mut Visibility, Has<Swimming>)>,
     mut cars: Query<Seat>,
     talkers: Query<(Entity, &WorldPos), OtherTalker>,
 ) {
     if !keys.just_pressed(KeyCode::KeyE) || downed.0.is_some() {
         return;
     }
-    let (mut player, mut pos, mut visibility, swimming) = player.into_inner();
+    let (player_entity, mut player, mut pos, mut visibility, swimming) = player.into_inner();
     if swimming {
         return;
     }
 
     if let Some(entity) = player.driving.take() {
-        if let Ok((_, mut car, ..)) = cars.get_mut(entity) {
+        if let Ok((_, mut car, _, _, sinking)) = cars.get_mut(entity) {
             car.input = CarInput::default();
-            pos.0 = exit_spot(&car, &walls.0);
+            if sinking {
+                // Too late to step onto the quay: out into the water, as if thrown out.
+                pos.0 = car.state.pos;
+                commands.entity(player_entity).insert(Swimming);
+                toast.show("Swim for the quay!");
+                info!("water: player got out of the sinking car at {:.0}", car.state.pos);
+            } else {
+                pos.0 = exit_spot(&car, &walls.0);
+            }
         }
         commands.entity(entity).remove::<PlayerDriven>();
         *visibility = Visibility::Inherited;
@@ -464,5 +472,57 @@ mod tests {
         assert_eq!(choose_use(Some(TALK_REACH + 1.0), None), Use::Nothing);
         assert_eq!(choose_use(None, Some(REACH + 1.0)), Use::Nothing);
         assert_eq!(choose_use(None, Some(REACH - 1.0)), Use::Enter, "no contact: E still enters cars");
+    }
+
+    /// A world where the player sits in a car at `at` and presses E.
+    fn in_car_pressing_e(at: Vec2, sinking: bool) -> (World, Entity, Entity) {
+        use crate::vehicle::physics::{CarSpec, CarState};
+        let mut world = World::new();
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::KeyE);
+        world.insert_resource(keys);
+        world.init_resource::<Downed>();
+        world.init_resource::<Assets<Image>>();
+        world.insert_resource(PersonArt { player: vec![], people: vec![], police: vec![], rivals: vec![] });
+        world.insert_resource(FootWalls(crate::city::layout::foot_walls(&crate::city::layout::CityLayout::generate(crate::city::CITY_SEED))));
+        world.insert_resource(GameRng(Rng::new(1)));
+        world.init_resource::<Toast>();
+        world.init_resource::<Messages<Offense>>();
+        world.init_resource::<Messages<Panic>>();
+        world.init_resource::<Messages<TalkTo>>();
+        let car = Car { state: CarState::new(at, -std::f32::consts::FRAC_PI_2), spec: CarSpec::CIVILIAN, input: CarInput::default(), health: 100.0, kind: CarKind::Civilian };
+        let car = world.spawn((car, PlayerDriven)).id();
+        if sinking {
+            world.entity_mut(car).insert(Sinking { t: 0.2, ejected: false });
+        }
+        let player = world.spawn((Player { driving: Some(car) }, WorldPos(at), Visibility::Hidden)).id();
+        (world, player, car)
+    }
+
+    #[test]
+    fn getting_out_of_a_sinking_car_means_swimming_from_it() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Just off the quay: the quay is within a door's reach, but it's too late to step onto it.
+        let at = Vec2::new(3.0 * crate::city::layout::BLOCK - 10.0, QUAY_EDGE - 6.0);
+        let (mut world, player, car) = in_car_pressing_e(at, true);
+        world.run_system_once(enter_or_exit).unwrap();
+        let p = world.entity(player);
+        assert_eq!(p.get::<Player>().unwrap().driving, None);
+        assert!(p.contains::<Swimming>(), "swims");
+        assert_eq!(p.get::<WorldPos>().unwrap().0, at, "in the water at the car");
+        assert_eq!(*p.get::<Visibility>().unwrap(), Visibility::Inherited);
+        assert!(!world.entity(car).contains::<PlayerDriven>());
+    }
+
+    #[test]
+    fn getting_out_of_a_car_on_the_road_still_steps_out_beside_it() {
+        use bevy::ecs::system::RunSystemOnce;
+        let at = Vec2::new(3.0 * crate::city::layout::BLOCK - 10.0, 0.0);
+        let (mut world, player, _) = in_car_pressing_e(at, false);
+        world.run_system_once(enter_or_exit).unwrap();
+        let p = world.entity(player);
+        assert!(!p.contains::<Swimming>());
+        let pos = p.get::<WorldPos>().unwrap().0;
+        assert!((pos.distance(at) - 14.0).abs() < 1e-3, "beside the door at {pos}");
     }
 }

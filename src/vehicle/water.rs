@@ -10,11 +10,12 @@ use super::{Car, PlayerDriven, PoliceDriver, TrafficDriver};
 use crate::art::textures;
 use crate::audio::{Sfx, Sound};
 use crate::city::layout::is_water;
-use crate::game::{GameRng, dt};
+use crate::game::dt;
 use crate::hud::Toast;
 use crate::player::{Player, Swimming};
 use crate::projection::{self, z};
 use crate::stacking::render::WorldPos;
+use crate::weather::CosmeticRng;
 
 /// Seconds from hitting the water until the car is gone.
 pub const SINK_TIME: f32 = 2.6;
@@ -119,7 +120,7 @@ pub struct Spray {
 pub fn enter_water(
     mut commands: Commands,
     art: Res<WaterArt>,
-    mut rng: ResMut<GameRng>,
+    mut rng: ResMut<CosmeticRng>,
     mut toast: ResMut<Toast>,
     mut sfx: MessageWriter<Sfx>,
     cars: Query<(Entity, &Car, Has<PlayerDriven>), Without<Sinking>>,
@@ -167,7 +168,7 @@ pub fn sink_cars(
     mut commands: Commands,
     time: Res<Time>,
     art: Res<WaterArt>,
-    mut rng: ResMut<GameRng>,
+    mut rng: ResMut<CosmeticRng>,
     mut toast: ResMut<Toast>,
     mut cars: Query<(Entity, &Car, &mut Sinking), Without<Player>>,
     player: Single<PlayerSeat, Without<Car>>,
@@ -273,6 +274,7 @@ pub fn animate_water(
 mod tests {
     use super::*;
     use crate::city::layout::{BLOCK, QUAY_EDGE};
+    use crate::game::GameRng;
     use crate::vehicle::physics::{CarInput, CarSpec, CarState, collide_with_walls, step};
 
     #[test]
@@ -349,5 +351,31 @@ mod tests {
         }
         assert!(wet.is_some(), "never reached the water, stopped at {}", state.pos);
         assert!(state.pos.y < QUAY_EDGE);
+    }
+
+    #[test]
+    fn splashes_and_bubbles_never_draw_from_the_game_rng() {
+        use crate::util::rng::Rng;
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.insert_resource(GameRng(Rng::new(5)));
+        world.init_resource::<crate::weather::CosmeticRng>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<WaterArt>();
+        world.init_resource::<Toast>();
+        world.init_resource::<Messages<Sfx>>();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(100));
+        world.insert_resource(time);
+        world.spawn((Player { driving: None }, WorldPos(Vec2::ZERO), Visibility::Hidden));
+        let wet = Vec2::new(700.0, QUAY_EDGE - 30.0);
+        let car = |pos| Car { state: CarState::new(pos, 0.0), spec: CarSpec::CIVILIAN, input: CarInput::default(), health: 100.0, kind: super::super::CarKind::Civilian };
+        world.spawn(car(wet));
+        world.spawn((car(wet + Vec2::X * 40.0), Sinking { t: 0.53, ejected: false }));
+        world.run_system_once(enter_water).unwrap();
+        world.run_system_once(sink_cars).unwrap();
+        let spray = world.query::<&Spray>().iter(&world).count();
+        assert!(spray > 14, "{spray} drops: splash and bubbles ran");
+        assert_eq!(world.resource_mut::<GameRng>().0.next_u64(), Rng::new(5).next_u64(), "looks drew from the game's dice");
     }
 }
