@@ -24,6 +24,8 @@ const RADIUS: f32 = 3.0;
 const WALK: f32 = 42.0;
 const JOG: f32 = 80.0;
 const REACH: f32 = 24.0;
+/// How close the player must stand to someone to talk to them with E.
+pub const TALK_REACH: f32 = 22.0;
 
 pub struct PlayerPlugin;
 
@@ -31,6 +33,7 @@ impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(PersonArt::build())
             .add_message::<ForceExit>()
+            .add_message::<TalkTo>()
             .add_systems(Startup, spawn_player)
             .add_systems(Update, enter_or_exit.in_set(GameSet::Input))
             .add_systems(Update, (walk, ride_along, flee).in_set(GameSet::Physics))
@@ -54,12 +57,45 @@ pub struct Fleeing {
 #[derive(Message)]
 pub struct ForceExit;
 
+/// Someone the player can talk to with E (a contact).
+#[derive(Component)]
+pub struct Talker;
+
+/// The player pressed E next to this `Talker`.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct TalkTo(pub Entity);
+
+type OtherTalker = (With<Talker>, Without<Player>);
+
+/// What E does on foot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    Talk,
+    Enter,
+    Nothing,
+}
+
+/// E on foot talks to the nearest person in reach unless a car is nearer;
+/// `talker` and `car` are the distances to the nearest of each.
+pub fn choose_use(talker: Option<f32>, car: Option<f32>) -> Use {
+    let talker = talker.filter(|d| *d < TALK_REACH);
+    let car = car.filter(|d| *d < REACH);
+    match (talker, car) {
+        (Some(t), Some(c)) if c < t => Use::Enter,
+        (Some(_), _) => Use::Talk,
+        (None, Some(_)) => Use::Enter,
+        (None, None) => Use::Nothing,
+    }
+}
+
 #[derive(Resource)]
 pub struct PersonArt {
     pub player: Vec<Arc<SliceSheet>>,
     /// A few civilian looks, each with every pose.
     pub people: Vec<Vec<Arc<SliceSheet>>>,
     pub police: Vec<Arc<SliceSheet>>,
+    /// Glass Saints gang members: white jackets, black trousers.
+    pub rivals: Vec<Arc<SliceSheet>>,
 }
 
 /// Every pose of one look, in `PERSON_POSES` order (stack frames).
@@ -75,6 +111,7 @@ impl PersonArt {
             player: person_frames(player),
             people: (0..8).map(|_| person_frames(Look::random(&mut rng))).collect(),
             police: person_frames(Look::police()),
+            rivals: person_frames(Look::rival()),
         }
     }
 }
@@ -177,8 +214,10 @@ fn enter_or_exit(
     mut toast: ResMut<Toast>,
     mut offenses: MessageWriter<Offense>,
     mut panic: MessageWriter<Panic>,
+    mut talk: MessageWriter<TalkTo>,
     player: Single<(&mut Player, &mut WorldPos, &mut Visibility)>,
     mut cars: Query<(Entity, &mut Car, Has<TrafficDriver>, Has<PoliceDriver>)>,
+    talkers: Query<(Entity, &WorldPos), OtherTalker>,
 ) {
     if !keys.just_pressed(KeyCode::KeyE) || downed.0.is_some() {
         return;
@@ -200,8 +239,18 @@ fn enter_or_exit(
         .map(|(e, car, traffic, police)| {
             (e, car.state.pos.distance(pos.0), car.state, traffic, police || car.kind == CarKind::Police)
         })
-        .filter(|c| c.1 < REACH)
         .min_by(|a, b| a.1.total_cmp(&b.1));
+    let talker = talkers.iter().map(|(e, p)| (e, p.0.distance(pos.0))).min_by(|a, b| a.1.total_cmp(&b.1));
+    match choose_use(talker.map(|t| t.1), nearest.map(|c| c.1)) {
+        Use::Talk => {
+            if let Some((entity, _)) = talker {
+                talk.write(TalkTo(entity));
+            }
+            return;
+        }
+        Use::Nothing => return,
+        Use::Enter => {}
+    }
     let Some((entity, _, state, traffic, police)) = nearest else { return };
 
     let mut car_commands = commands.entity(entity);
@@ -283,5 +332,22 @@ fn flee(
         stack.frame = gait.step(next.distance(pos.0));
         pos.0 = next;
         heading.0 = fleeing.vel.to_angle();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e_talks_unless_a_car_is_nearer() {
+        assert_eq!(choose_use(Some(10.0), None), Use::Talk);
+        assert_eq!(choose_use(Some(10.0), Some(18.0)), Use::Talk, "the contact is nearer");
+        assert_eq!(choose_use(Some(18.0), Some(10.0)), Use::Enter, "the car is nearer");
+        assert_eq!(choose_use(Some(12.0), Some(12.0)), Use::Talk, "a tie talks");
+        assert_eq!(choose_use(Some(TALK_REACH + 1.0), Some(20.0)), Use::Enter, "contact out of reach");
+        assert_eq!(choose_use(Some(TALK_REACH + 1.0), None), Use::Nothing);
+        assert_eq!(choose_use(None, Some(REACH + 1.0)), Use::Nothing);
+        assert_eq!(choose_use(None, Some(REACH - 1.0)), Use::Enter, "no contact: E still enters cars");
     }
 }

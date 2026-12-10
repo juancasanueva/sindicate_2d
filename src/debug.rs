@@ -17,6 +17,10 @@
 //!   cache (logged: launches, hits, explosions, how high the bodies fly, the cache).
 //! - `SINDICATE_DEMO=heli` drives east at five stars until a roadblock goes up ahead, stops short
 //!   of it and waits under the helicopter's searchlight (logged).
+//! - `SINDICATE_DEMO=missions` walks up to the contacts and plays their jobs on autopilot (logged):
+//!   Marta's chase and defend, Teo's getaway, Teo's speed bomb (blown on purpose, then retried),
+//!   and Vera's finale. `SINDICATE_MISSION=chase|defend|getaway|bomb|finale` plays only that one;
+//!   `SINDICATE_LINE_SECS` holds each dialogue line longer (default 0.35) for captures.
 
 use bevy::camera::RenderTarget;
 use bevy::prelude::*;
@@ -69,6 +73,9 @@ impl Plugin for DebugPlugin {
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("heli") {
             app.add_systems(Update, demo_heli.before(GameSet::Input));
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("missions") {
+            app.add_systems(Update, demo_missions.before(GameSet::Input));
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("drive") {
             app.add_systems(Update, demo_drive.before(GameSet::Input));
@@ -204,8 +211,9 @@ fn demo_gear(
     }
 }
 
-/// Skips each line after a beat, takes a fresh car to the shop for the
-/// delivery jobs, and sets the torch target alight.
+/// Skips each line after a beat, walks up to Vera and presses E for each
+/// job, takes a fresh car to the shop for the delivery jobs, and sets the
+/// torch target alight. Stops after her first three jobs.
 #[allow(clippy::too_many_arguments)]
 fn demo_story(
     time: Res<Time>,
@@ -216,7 +224,9 @@ fn demo_story(
     mut heat: ResMut<crate::crime::Heat>,
     player: Single<(&Player, &mut WorldPos)>,
     mut cars: Query<(&mut Car, Has<crate::story::TorchTarget>), Without<Player>>,
+    contacts: Query<(&crate::story::Contact, &WorldPos), Without<Player>>,
 ) {
+    use crate::story::{Contact, Job};
     let now = time.elapsed_secs();
     keys.release(KeyCode::Space);
     keys.release(KeyCode::KeyE);
@@ -225,13 +235,23 @@ fn demo_story(
     }
     *last = now;
     if let Some(line) = dialogue.line() {
-        info!("story: debt {} job {:?}: {line}", story.debt, story.job());
+        info!("story: debt {} job {:?} {}: {line}", story.debt, story.job(), dialogue.speaker().map_or("", |c| c.name()));
         keys.press(KeyCode::Space);
         return;
     }
     let (player, mut pos) = player.into_inner();
     match (story.job(), player.driving) {
-        (crate::story::Job::Torch, _) => {
+        (None, Some(_)) => keys.press(KeyCode::KeyE),
+        (None, None) if story.done[Contact::Vera.index()] >= 3 => {}
+        (None, None) => {
+            // Walk up to Vera (from the sidewalk side, away from the cars) and ask.
+            if let Some((_, vera)) = contacts.iter().find(|(c, _)| **c == Contact::Vera) {
+                pos.0 = vera.0 + Vec2::new(-6.0, 4.0);
+                keys.press(KeyCode::KeyE);
+                info!("story: E next to Vera, debt {}", story.debt);
+            }
+        }
+        (Some(Job::Torch), _) => {
             if let Some((mut car, _)) = cars.iter_mut().find(|(_, target)| *target) {
                 car.health = 0.0;
             }
@@ -252,6 +272,359 @@ fn demo_story(
                 heat.level = 0.0;
             }
         }
+    }
+}
+
+/// The missions demo's plan and what it has seen.
+#[derive(Default)]
+struct MissionDemo {
+    started: bool,
+    /// Contacts still to talk to, in order.
+    queue: Vec<crate::story::Contact>,
+    /// Last logged state, and when it began.
+    state: String,
+    since: f32,
+    /// Last throttled action and status log.
+    acted: f32,
+    logged: f32,
+    /// The speed bomb is blown once on purpose before it is done right.
+    blow_bomb: bool,
+    braked: bool,
+    /// The bomb car's planned route, waypoint by waypoint.
+    route: Vec<Vec2>,
+    /// Seconds each dialogue line stays up (`SINDICATE_LINE_SECS`, for captures).
+    line_secs: f32,
+    /// Last time the defend autopilot had a clear shot.
+    blocked: f32,
+    finished: bool,
+}
+
+/// A stage's phase without its timers, for the log.
+fn phase_name(stage: &crate::missions::Stage) -> String {
+    use crate::missions::{Stage, bomb, getaway};
+    match stage {
+        Stage::Chase(c) => format!("chase {:?}", c.phase),
+        Stage::Getaway(g) => match g.phase {
+            getaway::Phase::Wait(_) => "getaway wait".into(),
+            getaway::Phase::Lose(_) => "getaway lose the heat".into(),
+            p => format!("getaway {p:?}"),
+        },
+        Stage::Defend(d) => format!("defend {}", d.phase.label()),
+        Stage::Bomb(b) => match b.phase {
+            bomb::Phase::Run { .. } => "bomb run".into(),
+            p => format!("bomb {p:?}"),
+        },
+    }
+}
+
+/// Plays the contacts' jobs on autopilot: talks to each contact, then does
+/// what each stage asks by teleporting, ramming, shooting and driving.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn demo_missions(
+    time: Res<Time>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut demo: Local<MissionDemo>,
+    (mut story, dialogue, mission, hud, objective): (
+        ResMut<crate::story::Story>,
+        Res<crate::story::Dialogue>,
+        Res<crate::missions::Mission>,
+        Res<crate::hud::JobHud>,
+        Res<crate::hud::Objective>,
+    ),
+    (mut heat, wallet): (ResMut<crate::crime::Heat>, Res<crate::jobs::Wallet>),
+    player: Single<(&Player, &mut WorldPos, &mut crate::combat::Health, &mut crate::combat::weapons::Arsenal)>,
+    mut cars: Query<(Entity, &mut Car, Has<crate::missions::chase::Courier>, Has<crate::missions::bomb::BombCar>), Without<Player>>,
+    contacts: Query<(&crate::story::Contact, &WorldPos), Without<Player>>,
+    bags: Query<&WorldPos, (With<crate::missions::chase::Bag>, Without<Player>)>,
+    rivals: Query<(Entity, &WorldPos), (With<crate::combat::police::Rival>, With<crate::combat::police::Officer>, Without<Player>)>,
+    (mut shots, mut impacts): (MessageWriter<crate::combat::ShootAt>, MessageWriter<crate::vehicle::CarImpact>),
+    walls: Res<crate::city::Walls>,
+    (mut commands, mut rng): (Commands, ResMut<crate::game::GameRng>),
+) {
+    use crate::missions::{Stage, bomb, chase, defend, getaway};
+    use crate::story::Contact;
+    let now = time.elapsed_secs();
+    keys.release(KeyCode::Space);
+    keys.release(KeyCode::KeyE);
+    let (player, mut pos, mut health, mut arsenal) = player.into_inner();
+    if !demo.started {
+        if now < 0.5 {
+            return;
+        }
+        demo.started = true;
+        let only = std::env::var("SINDICATE_MISSION").unwrap_or_default();
+        // Vera's first car job is set aside; her car jobs are the story demo's.
+        story.active = None;
+        demo.queue = match only.as_str() {
+            "chase" => vec![Contact::Marta],
+            "defend" => {
+                story.done[Contact::Marta.index()] = 1;
+                vec![Contact::Marta]
+            }
+            "getaway" => vec![Contact::Teo],
+            "bomb" => {
+                story.done[Contact::Teo.index()] = 1;
+                vec![Contact::Teo, Contact::Teo]
+            }
+            "finale" => {
+                story.done = [4, 2, 2];
+                vec![Contact::Vera]
+            }
+            _ => vec![Contact::Marta, Contact::Marta, Contact::Teo, Contact::Teo, Contact::Teo, Contact::Vera],
+        };
+        demo.blow_bomb = demo.queue.iter().filter(|c| **c == Contact::Teo).count() >= 2;
+        demo.line_secs = std::env::var("SINDICATE_LINE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(0.35);
+        info!("missions demo: plan {:?} (only {only:?})", demo.queue);
+    }
+    // Patched up and stocked the whole time: the demo is about the jobs.
+    health.hp = health.max;
+    if arsenal.current().1 < 10 {
+        arsenal.add(crate::combat::weapons::Weapon::Pistol, 30);
+    }
+
+    let state = format!("{:?} / {}", story.job(), mission.current.as_ref().map_or("-".into(), phase_name));
+    if state != demo.state {
+        info!("missions demo t={now:.1}: {state}");
+        demo.state = state;
+        demo.since = now;
+    }
+    if now - demo.logged >= 1.0 && mission.job().is_some() {
+        demo.logged = now;
+        let meter = hud.meter.map(|m| m.text().0).unwrap_or_default();
+        info!("missions demo t={now:.0}: '{}' {meter} heat {:.1}", objective.0, heat.level);
+        let standing: Vec<String> = rivals.iter().map(|r| format!("{:.0}", r.1.0)).collect();
+        if !standing.is_empty() {
+            info!("missions demo: player at {:.0}, gang standing at {standing:?}", pos.0);
+        }
+    }
+    if let Some(line) = dialogue.line() {
+        if now - demo.acted > demo.line_secs {
+            info!("missions demo: {}: {line}", dialogue.speaker().map_or("", |c| c.name()));
+            keys.press(KeyCode::Space);
+            demo.acted = now;
+        }
+        return;
+    }
+    let in_phase = now - demo.since;
+    let throttle = |demo: &mut MissionDemo, every: f32| {
+        let due = now - demo.acted >= every;
+        if due {
+            demo.acted = now;
+        }
+        due
+    };
+
+    // No job: on to the next contact.
+    if story.job().is_none() {
+        // The bomb is blown on purpose only once.
+        if demo.braked {
+            demo.braked = false;
+            demo.blow_bomb = false;
+        }
+        if player.driving.is_some() {
+            keys.press(KeyCode::KeyE);
+            return;
+        }
+        let Some(&next) = demo.queue.first() else {
+            if !demo.finished {
+                demo.finished = true;
+                info!("missions demo: all done; debt {}, cash {}, chains {:?}", story.debt, wallet.cash, story.done);
+            }
+            return;
+        };
+        if in_phase < 1.0 || !throttle(&mut demo, 1.0) {
+            return;
+        }
+        if next == Contact::Vera && story.done[0] < 4 {
+            story.done[0] = 4;
+            info!("missions demo: Vera's car jobs counted as done (see the story demo)");
+        }
+        if let Some((_, at)) = contacts.iter().find(|(c, _)| **c == next) {
+            pos.0 = at.0 + Vec2::new(-5.0, 3.0);
+            keys.press(KeyCode::KeyE);
+            demo.queue.remove(0);
+            // Each job starts cold, so its own heat shows.
+            heat.level = 0.0;
+            info!("missions demo: E next to {}", next.name());
+        }
+        return;
+    }
+    let Some(stage) = mission.current.as_ref() else { return };
+    let home = mission.home();
+    let go_home = |keys: &mut ButtonInput<KeyCode>, pos: &mut WorldPos| {
+        if player.driving.is_some() {
+            keys.press(KeyCode::KeyE);
+        } else if let Some(home) = home {
+            pos.0 = home + Vec2::new(-5.0, 3.0);
+        }
+    };
+    // The nearest ordinary car, to get into.
+    let free_car = cars
+        .iter()
+        .filter(|(_, c, courier, bomb)| !courier && !bomb && c.health > 50.0)
+        .map(|(_, c, ..)| c.state.pos)
+        .min_by(|a, b| a.distance(pos.0).total_cmp(&b.distance(pos.0)));
+    match stage {
+        Stage::Chase(c) => match c.phase {
+            chase::Phase::Hunt { fleeing } => {
+                let Some(courier) = cars.iter().find(|c| c.2).map(|(e, c, ..)| (e, c.state)) else { return };
+                let Some(mine) = player.driving else {
+                    if let Some(car) = free_car
+                        && throttle(&mut demo, 0.5)
+                    {
+                        pos.0 = car + Vec2::new(0.0, -12.0);
+                        keys.press(KeyCode::KeyE);
+                    }
+                    return;
+                };
+                let Ok((_, mut car, ..)) = cars.get_mut(mine) else { return };
+                let behind = courier.1.pos - courier.1.forward() * if fleeing { 36.0 } else { 120.0 };
+                car.state = crate::vehicle::physics::CarState { pos: behind, heading: courier.1.heading, vel: courier.1.vel };
+                if fleeing && in_phase > 1.5 && throttle(&mut demo, 0.7) {
+                    impacts.write(crate::vehicle::CarImpact { car: courier.0, other: Some(mine), speed: 130.0, toward: -courier.1.forward() });
+                    info!("missions demo: rammed the courier");
+                }
+            }
+            chase::Phase::Grab => {
+                // Pull up short, get out, walk over to the bag.
+                if let Some(mine) = player.driving {
+                    if let Ok((_, mut car, ..)) = cars.get_mut(mine) {
+                        car.state.vel = Vec2::ZERO;
+                    }
+                    if in_phase > 2.0 {
+                        keys.press(KeyCode::KeyE);
+                    }
+                } else if let Some(bag) = bags.iter().next()
+                    && in_phase > 3.5
+                {
+                    pos.0 = bag.0;
+                }
+            }
+            chase::Phase::Return if in_phase > 1.0 => go_home(&mut keys, &mut pos),
+            _ => {}
+        },
+        Stage::Defend(d) => match d.phase {
+            defend::Phase::GoTo if in_phase > 1.0 => {
+                if player.driving.is_some() {
+                    keys.press(KeyCode::KeyE);
+                } else {
+                    pos.0 = d.spot;
+                }
+            }
+            defend::Phase::Hold { .. } => {
+                // Stray shots at bystanders would bring the police; this demo is about the gang.
+                heat.level = 0.0;
+                // The nearest one in the open: no wall or car in the way.
+                let circles: Vec<crate::combat::ray::Target<()>> = cars
+                    .iter()
+                    .flat_map(|(_, c, ..)| c.state.circles())
+                    .map(|center| crate::combat::ray::Target { id: (), center, radius: crate::vehicle::physics::CIRCLE_RADIUS })
+                    .collect();
+                let seen = |from: Vec2, r: Vec2| {
+                    let to = r - from;
+                    let (clear, car) = crate::combat::ray::cast(from, to.normalize_or_zero(), to.length(), &walls.0, &circles);
+                    clear >= to.length() - 2.0 && car.is_none()
+                };
+                let nearest = |from: Vec2, open: bool| {
+                    rivals
+                        .iter()
+                        .map(|r| r.1.0)
+                        .filter(|r| r.distance(from) < 170.0 && (!open || seen(from, *r)))
+                        .min_by(|a, b| a.distance(from).total_cmp(&b.distance(from)))
+                };
+                if let Some(target) = nearest(pos.0, true) {
+                    demo.blocked = now;
+                    if throttle(&mut demo, 0.8) {
+                        shots.write(crate::combat::ShootAt(target));
+                    }
+                } else if rivals.is_empty() {
+                    demo.blocked = now;
+                } else if now - demo.blocked > 4.0 {
+                    // Still no clear shot (one tucked behind a post): put them down directly.
+                    if let Some((entity, at)) = rivals.iter().min_by(|a, b| a.1.0.distance(pos.0).total_cmp(&b.1.0.distance(pos.0))) {
+                        crate::combat::knock_down(&mut commands, entity, (at.0 - pos.0).normalize_or_zero() * 80.0, 20.0, &mut rng.0);
+                        info!("missions demo: no clear shot for 4 s, knocking down the one at {:.0}", at.0);
+                    }
+                    demo.blocked = now;
+                } else if let Some(hidden) = nearest(pos.0, false)
+                    && throttle(&mut demo, 1.5)
+                {
+                    // Behind a post or a car: step round for a clear shot, staying on the corner.
+                    let free = |p: Vec2| walls.0.iter().all(|w| crate::vehicle::physics::circle_vs_rect(p, 4.0, *w).is_none());
+                    let step = (0..12)
+                        .map(|i| hidden + Vec2::from_angle(i as f32 * 0.52) * 35.0)
+                        .find(|p| free(*p) && p.distance(d.spot) < defend::AREA - 20.0 && seen(*p, hidden));
+                    if let Some(step) = step {
+                        pos.0 = step;
+                        info!("missions demo: stepping round to {step:.0} for a clear shot");
+                    }
+                }
+            }
+            defend::Phase::Return if in_phase > 1.0 => go_home(&mut keys, &mut pos),
+            _ => {}
+        },
+        Stage::Getaway(g) => match g.phase {
+            getaway::Phase::GoTo if in_phase > 1.0 => {
+                if player.driving.is_some() {
+                    keys.press(KeyCode::KeyE);
+                } else {
+                    pos.0 = g.pickup;
+                }
+            }
+            getaway::Phase::Lose(_) if in_phase > 6.0 && heat.level > 0.0 => {
+                heat.level = 0.0;
+                info!("missions demo: pretending the heat was lost");
+            }
+            getaway::Phase::Return if in_phase > 1.0 => go_home(&mut keys, &mut pos),
+            _ => {}
+        },
+        Stage::Bomb(b) => match b.phase {
+            bomb::Phase::GoTo => {
+                let Some(car) = cars.iter().find(|c| c.3).map(|(_, c, ..)| c.state) else { return };
+                if player.driving.is_some() {
+                    keys.press(KeyCode::KeyE);
+                } else if in_phase > 1.0 && throttle(&mut demo, 0.5) {
+                    pos.0 = car.pos + car.forward().perp() * 11.0;
+                    keys.press(KeyCode::KeyE);
+                }
+            }
+            bomb::Phase::Arm | bomb::Phase::Run { .. } => {
+                let Some(mine) = player.driving else { return };
+                let Ok((_, mut car, ..)) = cars.get_mut(mine) else { return };
+                let braking = demo.blow_bomb && matches!(b.phase, bomb::Phase::Run { .. }) && in_phase > 3.0;
+                if braking {
+                    demo.braked = true;
+                    if car.state.vel.length() > 1.0 {
+                        info!("missions demo: braking on purpose at {:.0}", car.state.pos);
+                    }
+                    car.state.vel = Vec2::ZERO;
+                    return;
+                }
+                // Driven blind through traffic: keep the car whole and the police
+                // away, so the run is about the speed line.
+                car.health = 100.0;
+                heat.level = 0.0;
+                // Down the GPS route (planned once) at 150 (108 km/h), corner to corner.
+                if demo.route.last() != Some(&b.drop) {
+                    demo.route = crate::hud::minimap::gps_route(car.state.pos, b.drop);
+                    info!("missions demo: driving the bomb along {:.0?}", demo.route);
+                }
+                while demo.route.len() > 1 && demo.route[0].distance(car.state.pos) < 6.0 {
+                    demo.route.remove(0);
+                }
+                if let Some(dir) = demo.route.first().and_then(|next| (*next - car.state.pos).try_normalize()) {
+                    car.state.heading = dir.to_angle();
+                    car.state.vel = dir * 150.0;
+                }
+            }
+            bomb::Phase::Park => {
+                if player.driving.is_some() && throttle(&mut demo, 0.5) {
+                    keys.press(KeyCode::KeyE);
+                }
+            }
+            bomb::Phase::Return if in_phase > 1.0 => go_home(&mut keys, &mut pos),
+            _ => {}
+        },
     }
 }
 

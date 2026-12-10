@@ -256,12 +256,18 @@ pub fn burn_down(
         if burning.0 > 0.0 {
             continue;
         }
-        let seed = rng.0.next_u64();
-        map_frames(&mut stack, |sheet| burn(sheet, seed));
-        commands.entity(entity).remove::<(Burning, TrafficDriver, PoliceDriver)>().insert(Wrecked);
-        let blast = Explosion { pos: car.state.pos, radius: BLAST_RADIUS, car: Some(entity) };
-        blasts.set_off(&mut commands, &mut rng.0, blast, 0.0);
+        blow_up(&mut commands, &mut rng.0, entity, car, &mut stack, &mut blasts);
     }
+}
+
+/// The car explodes now: it turns into a charred wreck and its blast goes off
+/// (no heat: nobody is to blame).
+pub fn blow_up(commands: &mut Commands, rng: &mut Rng, entity: Entity, car: &Car, stack: &mut DynamicStack, blasts: &mut Blasts) {
+    let seed = rng.next_u64();
+    map_frames(stack, |sheet| burn(sheet, seed));
+    commands.entity(entity).remove::<(Burning, TrafficDriver, PoliceDriver)>().insert(Wrecked);
+    let blast = Explosion { pos: car.state.pos, radius: BLAST_RADIUS, car: Some(entity) };
+    blasts.set_off(commands, rng, blast, 0.0);
 }
 
 /// Other cars near a blast take damage and get shoved; the closest may blow too.

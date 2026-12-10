@@ -8,7 +8,7 @@ pub mod weapons;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
-use self::police::Officer;
+use self::police::{Officer, Rival};
 use self::ray::Target;
 use self::explosives::ExplosiveArt;
 use self::weapons::{Arsenal, Weapon, pellet_dirs};
@@ -189,6 +189,9 @@ struct Tracer {
     life: f32,
 }
 
+/// A person in the line of fire, and whether they shoot back (officer) and are gang (rival).
+type Shootable<'a> = (Entity, &'a WorldPos, Has<Officer>, Has<Rival>);
+
 /// Everyone a bullet or a car can knock down (not the player).
 type PersonFilter = (Or<(With<Pedestrian>, With<Fleeing>, With<Officer>)>, Without<Knocked>, Without<Player>);
 
@@ -251,7 +254,7 @@ fn player_fire(
     walls: Res<Walls>,
     mut rng: ResMut<GameRng>,
     player: Single<(&Player, &WorldPos, &mut Heading, &mut Arsenal)>,
-    people: Query<(Entity, &WorldPos, Has<Officer>), PersonFilter>,
+    people: Query<Shootable, PersonFilter>,
     mut officers: Query<&mut Officer>,
     mut cars: Query<(Entity, &mut Car), Without<PlayerDriven>>,
     mut writers: (MessageWriter<Offense>, MessageWriter<Panic>, MessageWriter<Sfx>),
@@ -291,17 +294,20 @@ fn player_fire(
 
     #[derive(Clone, Copy)]
     enum Hit {
+        /// A person; whether they shoot back (an officer or a rival).
         Person(Entity, bool),
         Car(Entity),
     }
+    let rivals: Vec<Entity> = people.iter().filter(|p| p.3).map(|p| p.0).collect();
     let mut targets: Vec<Target<Hit>> = people
         .iter()
-        .map(|(e, p, officer)| Target { id: Hit::Person(e, officer), center: p.0, radius: PERSON_RADIUS })
+        .map(|(e, p, officer, _)| Target { id: Hit::Person(e, officer), center: p.0, radius: PERSON_RADIUS })
         .collect();
     for (e, car) in &cars {
         targets.extend(car.state.circles().into_iter().map(|c| Target { id: Hit::Car(e), center: c, radius: CIRCLE_RADIUS }));
     }
     let mut knocked = Vec::new();
+    let mut hit_rival = false;
     for pellet in pellet_dirs(dir, &spec, &mut rng.0) {
         let (distance, hit) = ray::cast(origin, pellet, spec.range, &walls.0, &targets);
         let shove = pellet * (60.0 + spec.damage * 1.5);
@@ -314,7 +320,11 @@ fn player_fire(
                         knocked.push(entity);
                     }
                 }
-                offenses.write(Offense(1.5 / spec.pellets as f32));
+                if rivals.contains(&entity) {
+                    hit_rival = true;
+                } else {
+                    offenses.write(Offense(1.5 / spec.pellets as f32));
+                }
             }
             Some(Hit::Person(entity, false)) => {
                 if !knocked.contains(&entity) {
@@ -332,7 +342,11 @@ fn player_fire(
         }
         spawn_tracer(&mut commands, origin, origin + pellet * distance, Color::srgb(3.0, 2.4, 1.2));
     }
-    offenses.write(Offense(0.2));
+    // A gang fight on their own turf: nobody calls it in.
+    let gang_fight = hit_rival || people.iter().any(|(_, p, _, rival)| rival && p.0.distance(pos.0) < 200.0);
+    if !gang_fight {
+        offenses.write(Offense(0.2));
+    }
     panic.write(Panic { pos: origin, radius: 150.0 });
     sfx.write(Sfx { sound: Sound::Gunshot, pos: origin, loudness: 1.0 });
 }

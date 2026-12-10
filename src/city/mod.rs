@@ -23,7 +23,7 @@ use crate::util::par::par_map;
 use crate::util::rng::Rng;
 use crate::vehicle::{BeamImage, CarArt, spawn_civilian};
 
-const CITY_SEED: u64 = 1999;
+pub const CITY_SEED: u64 = 1999;
 
 #[derive(Resource)]
 pub struct City(pub CityLayout);

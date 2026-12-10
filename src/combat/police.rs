@@ -19,11 +19,25 @@ const DEPLOY_RANGE: f32 = 110.0;
 const STAND_OFF: f32 = 70.0;
 const WALK: f32 = 38.0;
 
+/// Someone on foot who walks up to the player and shoots: a police officer,
+/// or (with `Rival`) a gang member.
 #[derive(Component, Debug)]
 pub struct Officer {
     pub hp: f32,
     cooldown: f32,
 }
+
+impl Officer {
+    /// `cooldown` is the wait before the first shot.
+    pub fn new(hp: f32, cooldown: f32) -> Self {
+        Self { hp, cooldown }
+    }
+}
+
+/// A gang member who shoots like an officer but isn't police: shooting them
+/// draws no extra heat, and they don't stand down when the heat is gone.
+#[derive(Component, Debug)]
+pub struct Rival;
 
 /// A cruiser whose crew is out on foot.
 #[derive(Component)]
@@ -65,7 +79,7 @@ pub(super) fn deploy_officers(
             commands.spawn((
                 dynamic_stack(&mut images, art.police.clone(), pos, (target.0 - pos).to_angle()),
                 Gait::default(),
-                Officer { hp: 60.0, cooldown: rng.0.range_f32(0.6, 1.4) },
+                Officer::new(60.0, rng.0.range_f32(0.6, 1.4)),
                 super::weapons::Cop,
             ));
         }
@@ -73,13 +87,14 @@ pub(super) fn deploy_officers(
 }
 
 type ParkedCruiser = (With<Deployed>, Without<PlayerDriven>);
+type PoliceOnFoot = (With<Officer>, Without<Rival>);
 
 /// With the heat gone, officers walk off and their cruisers leave the scene.
 pub(super) fn stand_down(
     mut commands: Commands,
     heat: Res<Heat>,
     player: Single<&WorldPos, With<Player>>,
-    officers: Query<(Entity, &WorldPos), With<Officer>>,
+    officers: Query<(Entity, &WorldPos), PoliceOnFoot>,
     cruisers: Query<(Entity, &WorldPos), ParkedCruiser>,
 ) {
     if heat.level > 0.0 {
@@ -96,7 +111,7 @@ pub(super) fn stand_down(
     }
 }
 
-type OfficerParts<'a> = (&'a mut Officer, &'a mut WorldPos, &'a mut Heading, &'a mut Gait, &'a mut DynamicStack);
+type OfficerParts<'a> = (&'a mut Officer, &'a mut WorldPos, &'a mut Heading, &'a mut Gait, &'a mut DynamicStack, Has<Rival>);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn officers_act(
@@ -113,12 +128,20 @@ pub(super) fn officers_act(
     let dt = dt(&time);
     let (player, target, mut health) = player.into_inner();
     let (sfx, panic) = &mut writers;
-    for (mut officer, mut pos, mut heading, mut gait, mut stack) in &mut officers {
+    for (mut officer, mut pos, mut heading, mut gait, mut stack, rival) in &mut officers {
         let to = target.0 - pos.0;
         let distance = to.length();
         heading.0 = to.to_angle();
-        if distance > STAND_OFF {
-            let mut next = pos.0 + to / distance * WALK * dt;
+        // Gang members keep coming until they can see who they are shooting at.
+        let blind = rival && {
+            let dir = to / distance.max(0.01);
+            ray::cast::<()>(pos.0 + dir * 4.0, dir, distance, &walls.0, &[]).0 < distance - 4.0
+        };
+        if distance > STAND_OFF || (blind && distance > 12.0) {
+            // Out of sight, they go round the blocks along the roads.
+            let goal = if blind { crate::vehicle::ai::police_target(pos.0, target.0) } else { target.0 };
+            let way = (goal - pos.0).normalize_or_zero();
+            let mut next = pos.0 + way * WALK * dt;
             for wall in &walls.0 {
                 if let Some((push, _)) = circle_vs_rect(next, 3.0, *wall) {
                     next += push;

@@ -1,4 +1,5 @@
 //! Vera's shop: bring her the car the job asks for, get paid (see `story`).
+//! Also the job box line and the GPS waypoint for car jobs and for no job.
 
 use bevy::prelude::*;
 
@@ -12,7 +13,7 @@ use crate::hud::{Objective, Toast};
 use crate::player::Player;
 use crate::projection::{self, z};
 use crate::stacking::render::{Depth, WorldPos};
-use crate::story::{Dialogue, Job, Story};
+use crate::story::{Contact, Dialogue, Story};
 use crate::vehicle::{Car, CarKind};
 
 const DROP_RADIUS: f32 = 22.0;
@@ -78,7 +79,7 @@ fn deliver(
         toast.show_once("Lose the heat first.");
         return;
     }
-    let job = story.job();
+    let Some(job) = story.job().filter(|j| j.delivers_car()) else { return };
     if let Err(why) = job.accepts(car.kind, car.health) {
         toast.show_once(why);
         return;
@@ -106,21 +107,30 @@ fn set_objective(
     story: Res<Story>,
     player: Single<(&Player, &WorldPos)>,
     cars: Query<&Car>,
+    contacts: Query<(&Contact, &WorldPos), Without<Player>>,
 ) {
     let (player, pos) = player.into_inner();
-    let job = story.job();
-    let wanted = if job == Job::CopCar { CarKind::Police } else { CarKind::Civilian };
+    let Some(job) = story.job() else {
+        // No job: point at the nearest contact with work.
+        objective.0 = story.objective().into();
+        waypoint.0 = contacts
+            .iter()
+            .filter(|(c, _)| story.has_work(**c))
+            .map(|(_, p)| p.0)
+            .min_by(|a, b| a.distance(pos.0).total_cmp(&b.distance(pos.0)));
+        return;
+    };
+    if !job.delivers_car() {
+        // The torch job and the jobs in `missions` set their own line and GPS.
+        return;
+    }
+    let wanted = if job == crate::story::Job::CopCar { CarKind::Police } else { CarKind::Civilian };
     let nearest_car = || {
         cars.iter()
             .filter(|c| c.kind == wanted && c.health > 0.0)
             .map(|c| c.state.pos)
             .min_by(|a, b| a.distance(pos.0).total_cmp(&b.distance(pos.0)))
     };
-    if job == Job::Torch {
-        // The torch job points the GPS at its target itself.
-        objective.0 = story.objective().into();
-        return;
-    }
     (objective.0, waypoint.0) = if player.driving.is_none() {
         (story.objective().into(), nearest_car())
     } else if heat.level > 0.0 {
@@ -135,18 +145,22 @@ fn pulse_marker(time: Res<Time>, mut marker: Single<&mut Sprite, With<DropMarker
     marker.color = Color::srgba(1.0, 1.0, 1.0, a);
 }
 
+/// An arrow on the screen edge towards the GPS target when it is off screen.
 fn point_arrow(
     view: Res<View>,
-    city: Res<City>,
-    player: Single<&Player>,
+    waypoint: Res<Waypoint>,
     arrow: Single<(&mut Transform, &mut Visibility), With<ObjectiveArrow>>,
 ) {
     let (mut transform, mut visibility) = arrow.into_inner();
-    let target = projection::to_screen(city.0.garage_drop);
+    let Some(target) = waypoint.0 else {
+        *visibility = Visibility::Hidden;
+        return;
+    };
+    let target = projection::to_screen(target);
     let half = view.size / 2.0 - Vec2::splat(12.0);
     let rel = target - view.center;
     let off_screen = rel.x.abs() > half.x || rel.y.abs() > half.y;
-    if player.driving.is_none() || !off_screen {
+    if !off_screen {
         *visibility = Visibility::Hidden;
         return;
     }

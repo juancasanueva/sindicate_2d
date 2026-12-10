@@ -25,6 +25,16 @@ pub const METRES_PER_UNIT: f32 = 0.2;
 
 const ROUTE: Rgba = [255, 184, 80, 255];
 
+/// Something shown on the minimap as a colored dot: a contact, a job target.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct MapMarker {
+    pub color: Rgba,
+    /// Dot radius in minimap pixels.
+    pub size: i32,
+    /// Kept on the rim when off the map, so it can always be found.
+    pub rim: bool,
+}
+
 /// The minimap image the HUD shows.
 #[derive(Resource)]
 pub struct Minimap {
@@ -125,6 +135,7 @@ pub fn redraw(
     mut images: ResMut<Assets<Image>>,
     player: Single<(&WorldPos, &Heading), With<Player>>,
     police: Query<&WorldPos, With<PoliceDriver>>,
+    markers: Query<(&WorldPos, &MapMarker, Option<&Visibility>)>,
 ) {
     let (pos, heading) = player.into_inner();
     let Some(mut image) = images.get_mut(&minimap.image) else { return };
@@ -165,6 +176,21 @@ pub fn redraw(
         let mut t = world_to_pixel(center, target) - Vec2::splat(SIZE as f32 / 2.0);
         t = t.clamp_length_max(radius - 5.0);
         dot(t + Vec2::splat(SIZE as f32 / 2.0), 2, [255, 210, 120, 255]);
+    }
+    for (at, marker, visibility) in &markers {
+        if visibility == Some(&Visibility::Hidden) {
+            continue;
+        }
+        let mut p = world_to_pixel(center, at.0) - Vec2::splat(SIZE as f32 / 2.0);
+        if p.length() > radius - 3.0 {
+            if !marker.rim {
+                continue;
+            }
+            p = p.clamp_length_max(radius - 4.0);
+        }
+        let p = p + Vec2::splat(SIZE as f32 / 2.0);
+        dot(p, marker.size + 1, [10, 10, 22, 255]);
+        dot(p, marker.size, marker.color);
     }
     let blink = ((time.elapsed_secs() * 4.0) as u32).is_multiple_of(2);
     for cop in &police {

@@ -42,6 +42,7 @@ impl Plugin for CrimePlugin {
             .init_resource::<DispatchTimer>()
             .init_resource::<RoadblockTimer>()
             .add_message::<Offense>()
+            .add_message::<Busted>()
             .add_systems(Update, police_drive.in_set(GameSet::Ai))
             .add_systems(
                 Update,
@@ -80,6 +81,10 @@ impl Heat {
 /// Something the police care about; the value is heat added.
 #[derive(Message)]
 pub struct Offense(pub f32);
+
+/// The police just arrested the player.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct Busted;
 
 #[derive(Resource, Default)]
 struct BustTimer(f32);
@@ -344,6 +349,7 @@ fn bust(
     mut wallet: ResMut<Wallet>,
     mut toast: ResMut<Toast>,
     mut exits: MessageWriter<ForceExit>,
+    mut busted: MessageWriter<Busted>,
     player: Single<(&Player, &WorldPos)>,
     cars: Query<&Car>,
     police: Query<&WorldPos, With<PoliceDriver>>,
@@ -365,6 +371,7 @@ fn bust(
     wallet.cash -= fine;
     toast.show(format!("BUSTED  -${fine}"));
     exits.write(ForceExit);
+    busted.write(Busted);
 }
 
 /// A police car, driving, parked with its crew out, or blocking the road.

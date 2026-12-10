@@ -1,7 +1,7 @@
 # Sindicate
 
 A rainy, neon-lit night city seen from above, drawn entirely with **sprite stacking**, in Rust with [Bevy](https://bevy.org) 0.20.
-Steal cars, outrun the police, and sell the cars to the chop shop until you have $5,000 for a seat at the syndicate's table.
+You sank Vera Kask's tow truck in the canal and now owe her $5,000. Work it off for the people who stand at their own corners of the city: Vera at her body shop, Marta Quill outside her all-night laundromat, and Teo Varga outside his pirate radio station. Every job pays the debt first; once Marta and Teo have nothing left for you, Vera has one last job against the Glass Saints gang.
 
 ## Run
 
@@ -13,15 +13,27 @@ cargo run
 | --- | --- |
 | WASD | Walk / drive |
 | Shift | Jog |
-| E | Enter or leave a car (taking an occupied one is a carjacking) |
+| E | Enter or leave a car (taking an occupied one is a carjacking); on foot next to a contact, talk to them (the nearer of the two wins) |
 | Left mouse | Shoot, fire a rocket or throw a grenade at the cursor (on foot, hold to keep firing) |
 | Q | Switch to the next weapon carried |
-| Space | Handbrake (drift) |
+| Space | Handbrake (drift); next line of dialogue |
 | Mouse wheel | Zoom (integer steps, 1x to 3x) |
 
-Heat rises when you steal cars, crash into them, shoot, or knock people down. Police are dispatched per star. Stay out of their sight to cool down, and stay fast or they will box you in and bust you. From two stars up, officers get out of their cruisers and shoot back. At four stars they park two cruisers across the road ahead of you (ram through or turn off), and at five a helicopter arrives: its searchlight chases you, slower than a fast car but faster than you can run, and while you are in the light the heat can't cool. Both are called off when the heat drops below three stars. If your health runs out you wake up at the clinic, minus part of your cash. The chop shop only buys when you have no heat.
+Heat rises when you steal cars, crash into them, shoot, or knock people down. Police are dispatched per star. Stay out of their sight to cool down, and stay fast or they will box you in and bust you. From two stars up, officers get out of their cruisers and shoot back. At four stars they park two cruisers across the road ahead of you (ram through or turn off), and at five a helicopter arrives: its searchlight chases you, slower than a fast car but faster than you can run, and while you are in the light the heat can't cool. Both are called off when the heat drops below three stars. If your health runs out you wake up at the clinic, minus part of your cash. Vera only takes a car when you have no heat. Gunfights with the Glass Saints draw no heat while they are around (nobody calls the police on a gang fight).
 
 You start with a pistol. Downed officers drop an SMG or a shotgun, sometimes a vest. Glowing crates on the sidewalks around the city (orange: rockets, green: grenades) restock a minute after you empty one. A rocket flies straight at the cursor and blows up on the first wall, car or person it meets, or at the cursor; a direct hit sets a car off. A grenade is lobbed in an arc to the cursor (up to 140 away), bounces off walls and goes off after 1.6 seconds. Explosions throw people into the air: they fly spinning with their limbs out, land, and slide. Cars running people down throw them too, the faster the higher; a bullet just knocks them over. A rocket fired at the ground under the helicopter brings it down in flames; the heat stays, and another one comes after a while.
+
+## Jobs
+
+Contacts glow at their corners and show on the minimap; their marker pulses while they have work. Walk up and press E: they start their next job if you aren't already on one (otherwise they tell you to finish it first). The job box shows who it is for, the stage and what to do; the GPS and the screen-edge arrow point the way; a meter at the top shows a countdown or a speed when the job has one.
+
+| Contact | Jobs, in order |
+| --- | --- |
+| Vera | Any car, a clean car, burn a marked car, a police car (all delivered to her bay); then, once Marta's and Teo's jobs are done, the finale: chase the Saints' courier and take his bag, drive their rigged car across town, then lose the heat and come back (three stages in one job). After that, any car. |
+| Marta | **Chase and grab**: a courier waits in his car and bolts when you get near, faster than traffic; ram (or shoot) his car until it gives up, take the bag he drops and bring it back. He escapes if he gets 700 away. **Defend**: hold a corner while three cars of Glass Saints arrive and get out shooting; be away from the corner for more than 6 seconds and it is lost. |
+| Teo | **Timed getaway**: wait 4 seconds at the pickup; the alarm raises the heat to four and a half stars (roadblocks, helicopter); lose all of it within two minutes, then go back. **Speed bomb**: get in the rigged car and get it over 90 km/h to arm it; it then has to stay over 72 km/h (under it for more than a second and it blows) until the drop far across town, where it is disarmed: get out. |
+
+A job fails on its own condition (the clock runs out, the bomb goes off, the courier escapes, you leave the corner) or when you go down or get busted during it: nothing is paid, its things are cleared away, and the contact gives you the same job again when you talk to them. Payouts go to the debt first; clearing the debt plays Vera's ending lines but skips none of the remaining jobs.
 
 The streets are alive: traffic stops at signals, queues, and honks when you block it; pedestrians walk the sidewalks and run from carjackings, crashes and gunfire. The HUD shows cash, health and heat (top left), the current job (bottom left), and a minimap turned like the camera with a GPS route and distance (bottom right). All sounds (horn, siren, helicopter rotor, rain, gunshots, crashes, explosions, rocket launches) are synthesized at startup.
 
@@ -48,7 +60,9 @@ The camera is turned 45 degrees, so streets run diagonally. A world point is rot
 | `src/street.rs` | Pedestrians on sidewalk loops, panic |
 | `src/combat/` | Hitscan (`ray.rs`), shooting, knockdowns and thrown bodies, health, officers on foot (`police.rs`), weapons, pickups and caches (`weapons.rs`), rockets and grenades (`explosives.rs`) |
 | `src/audio/` | Sound synthesis to WAV (`synth.rs`) and playback |
-| `src/player.rs`, `src/crime.rs`, `src/jobs.rs` | On foot, heat, police and roadblocks, chop-shop payouts and the GPS waypoint |
+| `src/player.rs`, `src/crime.rs`, `src/jobs.rs` | On foot (E: enter a car or talk), heat, police and roadblocks, car deliveries to Vera and the GPS waypoint |
+| `src/story.rs` | Contacts, their job chains and lines, the debt, the dialogue box |
+| `src/missions/` | Jobs with their own rules: contacts at their corners (`contacts.rs`), `chase.rs`, `getaway.rs`, `defend.rs`, `bomb.rs`; each a tested state machine plus its systems. `mod.rs` holds the stage under way, the finale's stages, payment, failure and cleanup |
 | `src/heli.rs` | The five-star helicopter, its shadow and its searchlight |
 | `src/weather.rs`, `src/camera.rs`, `src/hud/` | Rain, follow camera with bloom and grading, HUD and minimap |
 | `src/debug.rs` | Scripted checks (below) |
@@ -56,7 +70,7 @@ The camera is turned 45 degrees, so streets run diagonally. A world point is rot
 ## Checks
 
 ```sh
-cargo test       # stacking, physics, AI routing and stop lines, layout, projection, hitscan, sound, GPS, roadblocks, searchlight, rockets, grenades, caches, thrown bodies
+cargo test       # stacking, physics, AI routing and stop lines, layout, projection, hitscan, sound, GPS, roadblocks, searchlight, rockets, grenades, caches, thrown bodies, contacts and job chains, every job's state machine
 cargo clippy --all-targets
 SINDICATE_SCREENSHOT=shot.png cargo run                         # renders offscreen, saves, quits
 SINDICATE_DEMO=drive SINDICATE_SHOT_AT=6 SINDICATE_SCREENSHOT=shot.png cargo run   # steal a car, drive in circles
@@ -67,7 +81,10 @@ SINDICATE_WINDOW=1280x1010 cargo run                                     # open 
 SINDICATE_DEMO=wreck SINDICATE_SHOT_AT=4.6 SINDICATE_SCREENSHOT=shot.png cargo run   # dents, smoke, a car burning and blowing up
 SINDICATE_DEMO=boxin cargo run                                           # sit in a car while wanted; the police box you in
 SINDICATE_DEMO=gear SINDICATE_SHOT_AT=3.55 SINDICATE_SCREENSHOT=shot.png cargo run   # pick up a downed officer's gear, switch with Q, fire
-SINDICATE_DEMO=story cargo run                                           # reads Vera's lines and does her first three jobs (logged)
+SINDICATE_DEMO=story cargo run                                           # reads Vera's lines, presses E next to her for each job, does her first three (logged)
+SINDICATE_DEMO=missions cargo run                                        # every contact job on autopilot (logged): chase, defend, getaway, bomb blown then redone, the finale
+SINDICATE_DEMO=missions SINDICATE_MISSION=defend SINDICATE_SHOT_AT=9.5 SINDICATE_SCREENSHOT=shot.png cargo run   # one job only: chase|defend|getaway|bomb|finale
+SINDICATE_DEMO=missions SINDICATE_MISSION=chase SINDICATE_LINE_SECS=1.5 SINDICATE_SHOT_AT=12.2 SINDICATE_SCREENSHOT=shot.png cargo run   # Marta's lines held for a capture
 SINDICATE_DEMO=heli SINDICATE_SHOT_AT=7 SINDICATE_SCREENSHOT=shot.png cargo run    # five stars: a roadblock ahead, the helicopter's searchlight (logged)
 SINDICATE_DEMO=boom SINDICATE_SHOT_AT=4.9 SINDICATE_SCREENSHOT=shot.png cargo run  # rocket into a parked car, grenade into a crowd, helicopter shot down, a cache taken (logged)
 ```

@@ -68,6 +68,7 @@ impl Plugin for GamePlugin {
                 SoundPlugin,
                 crate::story::StoryPlugin,
                 HeliPlugin,
+                crate::missions::MissionsPlugin,
             ))
             .add_systems(
                 Update,

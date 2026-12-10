@@ -196,6 +196,12 @@ impl Look {
         use palette::*;
         Self { shirt: POLICE_SHIRT, pants: POLICE_SHIRT, skin: SKIN[1], hair: HAIR[0] }
     }
+
+    /// A Glass Saints gang member: white jacket, black trousers.
+    pub fn rival() -> Self {
+        use palette::*;
+        Self { shirt: Voxel::solid(226, 230, 238), pants: Voxel::solid(22, 22, 28), skin: SKIN[2], hair: HAIR[0] }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -394,6 +400,22 @@ pub fn cache_crate(accent: Voxel) -> VoxelModel {
     m.fill(0, 0, 0, 11, 7, 8, accent);
     m.fill(15, 15, 0, 11, 7, 8, accent);
     m.fill(5, 10, 4, 7, 9, 9, accent);
+    m
+}
+
+/// A duffel bag lying on the street: dark canvas, a strap, and a glowing
+/// `accent` tag so it can be spotted.
+pub fn bag(accent: Voxel) -> VoxelModel {
+    const CANVAS: Voxel = Voxel::solid(78, 66, 58);
+    const STRAP: Voxel = Voxel::solid(150, 128, 96);
+    let mut m = VoxelModel::new(20, 12, 10);
+    m.fill(2, 17, 1, 10, 0, 6, CANVAS);
+    m.fill(0, 19, 3, 8, 1, 5, CANVAS);
+    m.fill(4, 15, 5, 6, 7, 8, STRAP);
+    m.fill(6, 6, 0, 11, 0, 7, STRAP);
+    m.fill(13, 13, 0, 11, 0, 7, STRAP);
+    m.fill(8, 11, 0, 0, 2, 5, accent);
+    m.fill(8, 11, 11, 11, 2, 5, accent);
     m
 }
 

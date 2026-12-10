@@ -11,6 +11,7 @@ pub mod game;
 pub mod heli;
 pub mod hud;
 pub mod jobs;
+pub mod missions;
 pub mod player;
 pub mod projection;
 pub mod stacking;
