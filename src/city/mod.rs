@@ -76,10 +76,8 @@ pub struct CityPlugin;
 impl Plugin for CityPlugin {
     fn build(&self, app: &mut App) {
         let layout = CityLayout::generate(CITY_SEED);
-        let mut foot = layout.walls();
-        foot.push(layout::water());
         app.insert_resource(Walls(layout.walls()))
-            .insert_resource(FootWalls(foot))
+            .insert_resource(FootWalls(layout::foot_walls(&layout)))
             .insert_resource(City(layout))
             .init_resource::<DistrictBanner>()
             .add_systems(Startup, (spawn_city, spawn_district_banner))

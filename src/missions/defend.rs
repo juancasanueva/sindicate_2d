@@ -15,7 +15,7 @@ use crate::jobs::Waypoint;
 use crate::player::{Gait, PersonArt, Player};
 use crate::stacking::render::{WorldPos, dynamic_stack};
 use crate::vehicle::ai::seek;
-use crate::city::Walls;
+use crate::city::FootWalls;
 use crate::city::layout::{BLOCK, Dir, lane_point, nearest_line};
 use crate::vehicle::physics::{CarInput, circle_vs_rect};
 use crate::vehicle::{BeamImage, Car, CarArt, CarKind, PlayerDriven, spawn_car};
@@ -69,15 +69,16 @@ impl Phase {
 }
 
 /// Where a crew of `crew` gets out of a car at `car` facing `forward`: by the
-/// doors first, then around the car; never inside a wall or on top of each other.
-pub fn crew_spots(car: Vec2, forward: Vec2, crew: usize, walls: &[Rect]) -> Vec<Vec2> {
+/// doors first, then around the car; never inside a wall, in the water, or on
+/// top of each other.
+pub fn crew_spots(car: Vec2, forward: Vec2, crew: usize, walls: &FootWalls) -> Vec<Vec2> {
     let side = forward.perp();
     let doors = [side * 13.0, -side * 13.0, -forward * 17.0, forward * 17.0, side * 13.0 - forward * 12.0, -side * 13.0 - forward * 12.0];
     let around = (0..16).map(|i| Vec2::from_angle(i as f32 * std::f32::consts::TAU / 16.0) * 20.0);
     let mut spots: Vec<Vec2> = Vec::new();
     for offset in doors.into_iter().chain(around) {
         let p = car + offset;
-        let clear = walls.iter().all(|w| circle_vs_rect(p, 4.0, *w).is_none());
+        let clear = walls.0.iter().all(|w| circle_vs_rect(p, 4.0, *w).is_none());
         if clear && spots.iter().all(|s| s.distance(p) > 8.0) {
             spots.push(p);
         }
@@ -222,7 +223,7 @@ pub fn run(
     time: Res<Time>,
     mut images: ResMut<Assets<Image>>,
     (car_art, beam, people, art): (Res<CarArt>, Res<BeamImage>, Res<PersonArt>, Res<StageArt>),
-    walls: Res<Walls>,
+    walls: Res<FootWalls>,
     mut rng: ResMut<GameRng>,
     mut mission: ResMut<Mission>,
     (mut objective, mut waypoint, mut hud, mut toast): (ResMut<Objective>, ResMut<Waypoint>, ResMut<JobHud>, ResMut<Toast>),
@@ -249,7 +250,7 @@ pub fn run(
             continue;
         }
         commands.entity(entity).remove::<RivalDriver>();
-        for pos in crew_spots(car.state.pos, car.state.forward(), driver.crew, &walls.0) {
+        for pos in crew_spots(car.state.pos, car.state.forward(), driver.crew, &walls) {
             commands.spawn((
                 dynamic_stack(&mut images, people.rivals.clone(), pos, (player.0 - pos).to_angle()),
                 Gait::default(),
@@ -365,12 +366,31 @@ mod tests {
         // A wall right along the car's left side.
         let walls = [Rect::new(0.0, 108.0, 200.0, 300.0)];
         for crew in 1..=4 {
-            let spots = crew_spots(car, Vec2::X, crew, &walls);
+            let spots = crew_spots(car, Vec2::X, crew, &FootWalls(walls.to_vec()));
             assert_eq!(spots.len(), crew);
             for (i, p) in spots.iter().enumerate() {
                 assert!(circle_vs_rect(*p, 3.0, walls[0]).is_none(), "{p} in the wall");
                 assert!(p.distance(car) < 25.0);
                 assert!(spots[i + 1..].iter().all(|q| q.distance(*p) > 8.0));
+            }
+        }
+    }
+
+    #[test]
+    fn no_crew_gets_out_into_the_water() {
+        use crate::city::CITY_SEED;
+        use crate::city::layout::{CityLayout, QUAY_EDGE, foot_walls, is_water};
+        let foot = FootWalls(foot_walls(&CityLayout::generate(CITY_SEED)));
+        for x in [300.0, 700.0] {
+            let car = Vec2::new(x, QUAY_EDGE - 2.0);
+            for forward in [Vec2::X, Vec2::NEG_X, Vec2::NEG_Y] {
+                let spots = crew_spots(car, forward, 4, &foot);
+                // Facing the water there is room for fewer than a full crew.
+                assert!((1..=4).contains(&spots.len()), "car at {car} facing {forward}: {} out", spots.len());
+                for p in spots {
+                    assert!(!is_water(p), "car at {car} facing {forward}: crew in the water at {p}");
+                    assert!(foot.0.iter().all(|w| circle_vs_rect(p, 3.0, *w).is_none()), "{p} in a wall");
+                }
             }
         }
     }

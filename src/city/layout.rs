@@ -39,6 +39,14 @@ pub fn water() -> Rect {
     Rect::new(-EDGE, FAR_BANK, city_size() + EDGE, QUAY_EDGE)
 }
 
+/// What people on foot bump into: every wall, and the water (only a swimmer
+/// is ever in the Cut).
+pub fn foot_walls(layout: &CityLayout) -> Vec<Rect> {
+    let mut walls = layout.walls();
+    walls.push(water());
+    walls
+}
+
 /// True if `p` is in the Cut (strictly past the quay edge).
 pub fn is_water(p: Vec2) -> bool {
     let w = water();
@@ -1107,6 +1115,37 @@ mod tests {
         assert_eq!(watch.update(Vec2::new(3.5 * BLOCK, 4.5 * BLOCK)), Some(District::Glasshill));
         assert_eq!(watch.update(Vec2::new(3.0 * BLOCK - 8.0, 4.5 * BLOCK)), None, "back on the road");
         assert_eq!(watch.update(Vec2::new(450.0, QUAY_EDGE + 10.0)), Some(District::Cutwater), "the quay is the docks");
+    }
+
+    #[test]
+    fn foot_walls_contain_every_wall() {
+        for seed in seeds() {
+            let city = CityLayout::generate(seed);
+            let foot = foot_walls(&city);
+            for wall in city.walls() {
+                assert!(foot.contains(&wall), "seed {seed}: {wall:?} missing from the foot walls");
+            }
+            assert!(foot.contains(&water()), "seed {seed}: the water is not a foot wall");
+            assert_eq!(foot.len(), city.walls().len() + 1, "seed {seed}: nothing else");
+        }
+    }
+
+    #[test]
+    fn on_road_unchanged_inside_the_city() {
+        let old = |p: Vec2| {
+            let n = |c: f32| (c - nearest_line(c) as f32 * BLOCK).abs() <= ROAD_HALF;
+            n(p.x) || n(p.y)
+        };
+        let s = city_size() + ROAD_HALF;
+        let mut x = -ROAD_HALF;
+        while x <= s {
+            let mut y = -ROAD_HALF;
+            while y <= s {
+                assert_eq!(on_road(Vec2::new(x, y)), old(Vec2::new(x, y)), "{x},{y}");
+                y += 3.7;
+            }
+            x += 3.7;
+        }
     }
 
     #[test]
