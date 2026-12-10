@@ -152,7 +152,7 @@ impl District {
         };
         const CUTWATER: DistrictRules = DistrictRules {
             name: "CUTWATER DOCKS",
-            tagline: "cranes, containers and the Cut",
+            tagline: "cranes, containers and the harbour",
             floors: (2, 3),
             tall_floors: (4, 4),
             tall_share: 0.15,

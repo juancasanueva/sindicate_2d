@@ -8,12 +8,16 @@ use bevy::prelude::*;
 use bevy::sprite::Anchor;
 
 use crate::art::{models, textures};
+use crate::city::City;
+use crate::city::island::IslandPlan;
+use crate::city::layout::block_of;
 use crate::crime::{CALL_OFF_HEAT, Heat};
 use crate::game::{GameRng, GameSet, dt};
 use crate::player::Player;
 use crate::projection::{self, PPU, z};
 use crate::stacking::render::{Depth, DynamicStack, Heading, WorldPos, dynamic_stack};
 use crate::stacking::sheet::SliceSheet;
+use crate::util::rng::Rng;
 use crate::vehicle::damage::{Blasts, Explosion};
 
 /// Above this heat (five stars) the helicopter comes.
@@ -26,6 +30,8 @@ const HELI_SPEED: f32 = 240.0;
 /// How far from the player the helicopter appears and leaves.
 const ARRIVE_FROM: f32 = 500.0;
 const LEAVE_AT: f32 = 750.0;
+/// Headings tried for where it comes in from.
+const ARRIVE_TRIES: usize = 12;
 /// Screen pixels (zoom 1) between the helicopter and its shadow.
 pub const ALTITUDE: f32 = 92.0;
 /// Seconds from a rocket hit until the wreck hits the ground.
@@ -147,6 +153,19 @@ fn turn_toward(heading: f32, target: f32, max_turn: f32) -> f32 {
     heading + diff.clamp(-max_turn, max_turn)
 }
 
+/// Where the helicopter comes in from: `ARRIVE_FROM` from the player, over
+/// the island's land (it flies out from the city, not in off the open sea),
+/// inside the map. A few random headings, then every 10 degrees round from
+/// the way to the middle of the island; with no land that far round, from the middle's way.
+pub fn arrival_point(plan: &IslandPlan, rng: &mut Rng, player: Vec2) -> Vec2 {
+    let map = Rect::from_corners(Vec2::ZERO, plan.world_size());
+    let over_land = |at: Vec2| map.contains(at) && plan.is_land(block_of(at));
+    let inward = (map.center() - player).normalize_or(Vec2::X);
+    let random = (0..ARRIVE_TRIES).map(|_| Vec2::from_angle(rng.range_f32(0.0, std::f32::consts::TAU)));
+    let round = (0..36).map(|k| Vec2::from_angle(if k % 2 == 0 { 1.0 } else { -1.0 } * ((k + 1) / 2) as f32 * 10f32.to_radians()).rotate(inward));
+    random.chain(round).map(|way| player + way * ARRIVE_FROM).find(|&at| over_land(at)).unwrap_or(player + inward * ARRIVE_FROM)
+}
+
 /// World offset that draws a ground point `pixels` higher on screen.
 fn screen_up(pixels: f32) -> Vec2 {
     projection::from_screen(Vec2::new(0.0, pixels))
@@ -161,6 +180,7 @@ fn call_helicopter(
     art: Res<HeliArt>,
     mut images: ResMut<Assets<Image>>,
     mut rng: ResMut<GameRng>,
+    city: Res<City>,
     player: Single<&WorldPos, With<Player>>,
     helis: Query<(), With<Helicopter>>,
 ) {
@@ -168,7 +188,7 @@ fn call_helicopter(
     if heat.level <= HELI_HEAT || !helis.is_empty() || downed.0 > 0.0 {
         return;
     }
-    let ground = player.0 + Vec2::from_angle(rng.0.range_f32(0.0, std::f32::consts::TAU)) * ARRIVE_FROM;
+    let ground = arrival_point(city.plan(), &mut rng.0, player.0);
     let shadow = commands
         // Over the searchlight pool, under everything standing on the ground.
         .spawn((HeliShadow, WorldPos(ground), Depth::Fixed(z::LIGHT + 0.6), Sprite::from_image(art.shadow.clone()), Transform::default()))
@@ -353,6 +373,36 @@ mod tests {
         let steps: Vec<f32> = (0..=8).map(|i| crash_altitude(CRASH_TIME * (1.0 - i as f32 / 8.0))).collect();
         let drops: Vec<f32> = steps.windows(2).map(|w| w[0] - w[1]).collect();
         assert!(drops.windows(2).all(|d| d[1] > d[0]), "{drops:?}");
+    }
+
+    #[test]
+    fn the_helicopter_comes_in_over_the_island_even_on_its_coasts() {
+        use crate::city::layout::Dir;
+        let island = crate::city::test_island();
+        let plan = &island.plan;
+        let map = Rect::from_corners(Vec2::ZERO, plan.world_size());
+        let mut rng = Rng::new(3);
+        let mut places = vec![plan.islet.world().center(), island.contacts.teo, island.city.garage_drop];
+        for d in Dir::ALL {
+            places.extend(plan.quay_edges(d).into_iter().step_by(4));
+        }
+        let over_land = |at: Vec2| map.contains(at) && plan.is_land(block_of(at));
+        let mut ringed = 0;
+        for player in places {
+            // Is there land that far away at all, any way round?
+            let any = (0..360).any(|d| over_land(player + Vec2::from_angle((d as f32).to_radians()) * ARRIVE_FROM));
+            ringed += usize::from(any);
+            for _ in 0..20 {
+                let at = arrival_point(plan, &mut rng, player);
+                assert!((at.distance(player) - ARRIVE_FROM).abs() < 1e-2, "{at} from {player}");
+                assert!(!any || over_land(at), "{at} from {player}: over the water with land round");
+            }
+        }
+        assert!(ringed > 20, "{ringed}");
+        // Far out at sea past the map: from the island's middle.
+        let off = Vec2::new(-900.0, plan.world_size().y / 2.0);
+        let at = arrival_point(plan, &mut rng, off);
+        assert!(at.x > off.x + ARRIVE_FROM * 0.9, "{at}");
     }
 
     #[test]

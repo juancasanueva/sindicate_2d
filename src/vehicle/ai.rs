@@ -8,6 +8,7 @@ use bevy::math::{IVec2, Vec2};
 
 use super::physics::{CarInput, CarState};
 use crate::city::island::IslandPlan;
+use crate::city::island::roads::LaneSpot;
 use crate::city::layout::{BLOCK, Dir, Light, ROAD_HALF, lane_point};
 use crate::util::rng::Rng;
 
@@ -185,6 +186,13 @@ pub fn search_spot(plan: &IslandPlan, around: Vec2, rng: &mut Rng) -> Vec2 {
     let corner = IslandPlan::node_pos(node);
     let Some(&dir) = (!roads.is_empty()).then(|| rng.pick(&roads)) else { return corner };
     corner + dir.vec() * rng.range_f32(0.0, 0.9) * BLOCK
+}
+
+/// A random lane point mid-block on a street or shore road `range` from
+/// `from` that `accept` takes, in at most `tries` random draws (each one may
+/// land off the roads or out of range and count as a try).
+pub fn find_lane_spot(plan: &IslandPlan, rng: &mut Rng, from: Vec2, range: std::ops::Range<f32>, tries: usize, accept: impl Fn(Vec2) -> bool) -> Option<LaneSpot> {
+    (0..tries).find_map(|_| plan.try_lane_spot(rng, from, range.clone(), &Dir::ALL, 1, &accept))
 }
 
 /// Seconds of pushing without moving before a car backs off.

@@ -3,8 +3,9 @@
 //! running underneath, so police dots move while you read it.
 //!
 //! The picture is the minimap's base map (roads, blocks, the quays, the sea,
-//! landmarks) with each district tinted; names, contacts, caches, police,
-//! the job target, the GPS route and the player are UI nodes over it.
+//! landmarks) with each district tinted, shrunk to half size and drawn tile
+//! by tile on a background thread at startup; names, contacts, caches,
+//! police, the job target, the GPS route and the player are UI nodes over it.
 
 use std::f32::consts::FRAC_PI_2;
 
@@ -12,8 +13,9 @@ use bevy::asset::RenderAssetUsages;
 use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, futures::check_ready};
 
-use super::minimap::{BUILDING, LANDMARK, LOT, MapMarker, Minimap, gps_route};
+use super::minimap::{BUILDING, LANDMARK, LOT, MapMarker, MapPainter, Minimap, gps_route};
 use crate::city::City;
 use crate::city::island::IslandPlan;
 use crate::city::layout::{BLOCK, District, LandmarkKind};
@@ -33,7 +35,7 @@ impl Plugin for MapPlugin {
         app.init_resource::<CityMap>()
             .add_systems(Startup, setup.after(super::minimap::setup))
             .add_systems(Update, toggle.in_set(GameSet::Input))
-            .add_systems(Update, redraw.in_set(GameSet::Present));
+            .add_systems(Update, (show_picture, redraw).chain().in_set(GameSet::Present));
     }
 }
 
@@ -61,10 +63,14 @@ struct MapRoot;
 #[derive(Component)]
 struct MapOverlay;
 
-/// The player's arrow image.
+/// The player's arrow image, and the map picture (being drawn until `pending` is taken).
 #[derive(Resource)]
 struct MapArt {
     arrow: Handle<Image>,
+    picture: Handle<Image>,
+    /// The world area the picture covers.
+    bounds: Rect,
+    pending: Option<Task<Image>>,
 }
 
 const ROUTE: Color = Color::srgb(1.0, 0.72, 0.31);
@@ -226,12 +232,11 @@ fn swatch(size: f32, color: Color, round: bool) -> impl Bundle {
     )
 }
 
-fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, minimap: Res<Minimap>, city: Res<City>) {
-    let base = minimap.base();
-    let (size, bounds) = (base.size(), base.bounds());
-    let rgba = base.north_up_rgba(|world, color| match color {
-        c if c == BUILDING => blend(c, district_tint(city.plan().quarter_at(world)), 0.35),
-        c if c == LOT => blend(c, district_tint(city.plan().quarter_at(world)), 0.18),
+/// The map picture: the base map with each district's blocks tinted, shrunk.
+fn draw_picture(painter: &MapPainter, plan: &IslandPlan) -> Image {
+    let (size, rgba) = painter.shrunk_rgba(plan, |world, color| match color {
+        c if c == BUILDING => blend(c, district_tint(plan.quarter_at(world)), 0.35),
+        c if c == LOT => blend(c, district_tint(plan.quarter_at(world)), 0.18),
         c if c == LANDMARK => LANDMARK_FILL,
         c => c,
     });
@@ -244,9 +249,25 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, minimap: Res
     );
     // Shown smaller than it is: smooth sampling keeps thin streets from flickering.
     picture.sampler = ImageSampler::linear();
-    let picture = images.add(picture);
+    picture
+}
+
+fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, minimap: Res<Minimap>, city: Res<City>) {
+    let painter = minimap.painter().clone();
+    let bounds = painter.shrunk_bounds();
+    let size = painter.size() / super::minimap::FULL_SHRINK as u32;
+    // Drawn off the main thread; it is in place long before anyone opens the map
+    // (and waited for if not).
+    let picture = images.reserve_handle();
+    let plan = city.plan().clone();
+    let pending = AsyncComputeTaskPool::get().spawn(async move {
+        let start = std::time::Instant::now();
+        let image = draw_picture(&painter, &plan);
+        info!("map: picture {}x{} drawn in {:.0} ms", image.width(), image.height(), start.elapsed().as_secs_f32() * 1000.0);
+        image
+    });
     let arrow = images.add(arrow_image());
-    commands.insert_resource(MapArt { arrow: arrow.clone() });
+    commands.insert_resource(MapArt { arrow: arrow.clone(), picture: picture.clone(), bounds, pending: Some(pending) });
 
     let landmarks: Vec<(&str, Vec2)> = [
         (LandmarkKind::Crane, "CRANES"),
@@ -325,6 +346,46 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, minimap: Res
         });
 }
 
+/// Puts the map picture in place once it is drawn; opening the map before
+/// then waits for it.
+fn show_picture(map: Res<CityMap>, mut art: ResMut<MapArt>, mut images: ResMut<Assets<Image>>) {
+    let Some(task) = art.pending.as_mut() else { return };
+    let image = match check_ready(task) {
+        Some(image) => image,
+        None if map.open => block_on(art.pending.take().expect("pending")),
+        None => return,
+    };
+    art.pending = None;
+    let id = art.picture.id();
+    if let Err(e) = images.insert(id, image) {
+        error!("map: picture not stored: {e}");
+    }
+}
+
+/// A route leg drawn as a bar over the map picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bar {
+    /// Left edge before turning, in percent of the picture's width.
+    pub left: f32,
+    /// The center line, in percent of the picture's height.
+    pub top: f32,
+    /// Length in percent of the picture's width.
+    pub length: f32,
+    /// Clockwise turn (radians) about the bar's middle.
+    pub turn: f32,
+}
+
+/// The bar for a leg from `a` to `b` (map percentages) on a picture `aspect`
+/// (width over height) wide: laid level through the leg's middle, as long
+/// as the leg, then turned onto it, so legs at any slant run as they are.
+pub fn leg_bar(a: Vec2, b: Vec2, aspect: f32) -> Bar {
+    let mid = (a + b) / 2.0;
+    // In units of the picture's width, on both axes.
+    let run = Vec2::new(b.x - a.x, (b.y - a.y) / aspect);
+    let length = run.length();
+    Bar { left: mid.x - length / 2.0, top: mid.y, length, turn: run.y.atan2(run.x) }
+}
+
 /// M toggles the map, Esc closes it.
 fn toggle(keys: Res<ButtonInput<KeyCode>>, mut map: ResMut<CityMap>, mut root: Single<&mut Visibility, With<MapRoot>>) {
     map.press(keys.just_pressed(KeyCode::KeyM), keys.just_pressed(KeyCode::Escape));
@@ -339,7 +400,6 @@ fn redraw(
     mut commands: Commands,
     time: Res<Time>,
     (map, city): (Res<CityMap>, Res<City>),
-    minimap: Res<Minimap>,
     art: Res<MapArt>,
     waypoint: Res<Waypoint>,
     overlay: Single<Entity, With<MapOverlay>>,
@@ -352,7 +412,8 @@ fn redraw(
     if !map.open {
         return;
     }
-    let bounds = minimap.base().bounds();
+    let bounds = art.bounds;
+    let aspect = bounds.width() / bounds.height();
     let p = |world: Vec2| map_percent(bounds, world);
     let (pos, heading) = player.into_inner();
     let blink = ((time.elapsed_secs() * 4.0) as u32).is_multiple_of(2);
@@ -361,15 +422,14 @@ fn redraw(
     overlay.with_children(|o| {
         if let Some(target) = waypoint.0 {
             let route = gps_route(city.plan(), pos.0, target);
+            // Each leg as it runs: along a street, or slanted off the road to a target.
             for leg in route.windows(2) {
-                let (a, b) = (p(leg[0]), p(leg[1]));
-                let (min, max) = (a.min(b), a.max(b));
-                let node = if (a.y - b.y).abs() < 1e-3 {
-                    Node { width: percent(max.x - min.x), height: px(3), margin: UiRect::top(px(-1.5)), ..at(min) }
-                } else {
-                    Node { width: px(3), height: percent(max.y - min.y), margin: UiRect::left(px(-1.5)), ..at(min) }
-                };
-                o.spawn((node, BackgroundColor(ROUTE)));
+                let bar = leg_bar(p(leg[0]), p(leg[1]), aspect);
+                o.spawn((
+                    Node { width: percent(bar.length), height: px(3), margin: UiRect::top(px(-1.5)), ..at(Vec2::new(bar.left, bar.top)) },
+                    UiTransform { rotation: Rot2::radians(bar.turn), ..default() },
+                    BackgroundColor(ROUTE),
+                ));
             }
             for &corner in &route[1..route.len().saturating_sub(1)] {
                 o.spawn((Node { width: px(3), height: px(3), margin: UiRect { left: px(-1.5), top: px(-1.5), ..default() }, ..at(p(corner)) }, BackgroundColor(ROUTE)));
@@ -447,6 +507,42 @@ mod tests {
         assert!(arrow_turn(FRAC_PI_2).abs() < 1e-6, "facing north: no turn");
         assert!((arrow_turn(0.0) - FRAC_PI_2).abs() < 1e-6, "east: a quarter turn clockwise");
         assert!((arrow_turn(std::f32::consts::PI) + FRAC_PI_2).abs() < 1e-6, "west: a quarter turn back");
+    }
+
+    /// The two ends of a bar, back in map percentages, on a picture `aspect` wide.
+    fn bar_ends(bar: Bar, aspect: f32) -> [Vec2; 2] {
+        // In pixels of a picture 100 high.
+        let (w, h) = (100.0 * aspect, 100.0);
+        let center = Vec2::new((bar.left + bar.length / 2.0) / 100.0 * w, bar.top / 100.0 * h);
+        let half = Vec2::from_angle(bar.turn) * bar.length / 100.0 * w / 2.0;
+        [center - half, center + half].map(|e| Vec2::new(e.x / w * 100.0, e.y / h * 100.0))
+    }
+
+    #[test]
+    fn gps_legs_run_from_end_to_end_at_any_slant() {
+        let aspect = 3200.0 / 2672.0;
+        let legs = [
+            (Vec2::new(10.0, 20.0), Vec2::new(60.0, 20.0)),
+            (Vec2::new(60.0, 20.0), Vec2::new(10.0, 20.0)),
+            (Vec2::new(30.0, 70.0), Vec2::new(30.0, 15.0)),
+            (Vec2::new(30.0, 40.0), Vec2::new(36.0, 45.0)),
+            (Vec2::new(80.0, 10.0), Vec2::new(71.0, 13.0)),
+        ];
+        for (a, b) in legs {
+            let bar = leg_bar(a, b, aspect);
+            let [s, e] = bar_ends(bar, aspect);
+            assert!(s.distance(a) < 1e-3 && e.distance(b) < 1e-3, "{a} -> {b}: drawn {s} -> {e}");
+        }
+        // A street east-west lies level; north-south stands upright; neither is stretched.
+        let level = leg_bar(Vec2::new(10.0, 20.0), Vec2::new(60.0, 20.0), aspect);
+        assert!(level.turn.abs() < 1e-6 && (level.length - 50.0).abs() < 1e-4 && (level.left - 10.0).abs() < 1e-4);
+        let up = leg_bar(Vec2::new(30.0, 70.0), Vec2::new(30.0, 15.0), aspect);
+        assert!((up.turn + FRAC_PI_2).abs() < 1e-5 && (up.length - 55.0 / aspect).abs() < 1e-4);
+        // A diagonal leg in the world stays diagonal on the map (not forced level or upright).
+        let bounds = Rect::new(-120.0, -120.0, 6280.0, 5224.0);
+        let slant = leg_bar(map_percent(bounds, Vec2::new(1000.0, 1000.0)), map_percent(bounds, Vec2::new(1060.0, 1080.0)), bounds.width() / bounds.height());
+        let world_turn = -(80.0f32).atan2(60.0);
+        assert!((slant.turn - world_turn).abs() < 1e-4, "{} vs {world_turn}", slant.turn);
     }
 
     #[test]

@@ -162,7 +162,7 @@ impl Contact {
 
 pub const OPENING: &[&str] = &[
     "You're up. Good. The rain's been rattling my shutters all night.",
-    "My tow truck is at the bottom of the canal, kid, and you were the one driving it.",
+    "My tow truck is at the bottom of the harbour, kid, and you were the one driving it.",
     "Five grand. That's what you owe me, and I don't do payment plans.",
     "So you work it off. Cars come in, parts go out, and I keep every cent until we're square.",
 ];

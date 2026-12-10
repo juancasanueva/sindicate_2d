@@ -36,6 +36,15 @@ const SEARCH_CRUISE: f32 = 150.0;
 /// to the player they may.
 const DISPATCH_RING: std::ops::Range<f32> = 320.0..480.0;
 const DISPATCH_CLEAR: f32 = 250.0;
+/// Where they turn up when the ring lands mostly in the water (on a coast,
+/// round the islet): a wider ring.
+const DISPATCH_WIDE: std::ops::Range<f32> = 200.0..720.0;
+/// The longest drive by road from a new cruiser to the last known position:
+/// a spot across the water from it is no use.
+const DISPATCH_ROAD: f32 = 900.0;
+/// Random lane points tried in each ring, and road distances worked out at most.
+const DISPATCH_TRIES: usize = 200;
+const DISPATCH_ROAD_CHECKS: usize = 8;
 /// How far the police see.
 pub const SIGHT: f32 = 200.0;
 const BUST_TIME: f32 = 1.5;
@@ -47,6 +56,13 @@ pub const CALL_OFF_HEAT: f32 = 3.0;
 const ROADBLOCK_EVERY: f32 = 12.0;
 /// How far ahead of the player a roadblock goes up.
 const ROADBLOCK_AHEAD: std::ops::Range<f32> = 280.0..480.0;
+/// When the road ahead crosses a bridge or ends at the coast: how far away
+/// (in a straight line) a roadblock on a nearby road may go up instead, and
+/// how much longer than that the drive there by road may be.
+const ROADBLOCK_NEAR: std::ops::Range<f32> = 200.0..520.0;
+const ROADBLOCK_DETOUR: f32 = 1.6;
+/// At most this many nearby roads get their road distance worked out.
+const ROADBLOCK_ROAD_CHECKS: usize = 4;
 /// Slower than this, the player isn't heading anywhere to block.
 const ROADBLOCK_MIN_SPEED: f32 = 40.0;
 
@@ -155,11 +171,29 @@ pub fn chase_goal(sees: bool, player: Vec2, last: Option<Vec2>, search: Option<V
     search.or(last).unwrap_or(player)
 }
 
-/// A lane point for a new cruiser on a road of the island: `DISPATCH_RING`
-/// from `around` (the last known position) and no closer than
-/// `DISPATCH_CLEAR` to the `player`. A few tries a call; none may land.
+/// A lane point for a new cruiser on a street or shore road of the island:
+/// `DISPATCH_RING` from `around` (the last known position), no closer than
+/// `DISPATCH_CLEAR` to the `player`, and at most `DISPATCH_ROAD` from
+/// `around` by road. Where that ring is mostly water (a coast, the islet) a
+/// wider ring is tried, then the lane nearest the ring. Bounded: a fixed
+/// number of tries and road distances a call. `None` only when even the
+/// nearest lane is on top of the player.
 pub fn dispatch_spot(plan: &IslandPlan, rng: &mut crate::util::rng::Rng, around: Vec2, player: Vec2) -> Option<Vec2> {
-    plan.try_lane_spot(rng, around, DISPATCH_RING, &Dir::ALL, 40, |p| p.distance(player) >= DISPATCH_CLEAR).map(|s| s.pos)
+    for ring in [DISPATCH_RING, DISPATCH_WIDE] {
+        let checks = std::cell::Cell::new(0);
+        let accept = |p: Vec2| {
+            if p.distance(player) < DISPATCH_CLEAR || checks.get() >= DISPATCH_ROAD_CHECKS {
+                return false;
+            }
+            checks.set(checks.get() + 1);
+            crate::hud::minimap::route_length(&plan.route(p, around)) <= DISPATCH_ROAD
+        };
+        if let Some(spot) = crate::vehicle::ai::find_lane_spot(plan, rng, around, ring, DISPATCH_TRIES, accept) {
+            return Some(spot.pos);
+        }
+    }
+    let spot = plan.lane_spot(rng, around, DISPATCH_RING, &Dir::ALL).pos;
+    (spot.distance(player) >= DISPATCH_CLEAR).then_some(spot)
 }
 
 /// Backs a cruiser out of a wall or post it drove into.
@@ -439,6 +473,55 @@ pub fn roadblock_spot(plan: &IslandPlan, pos: Vec2, vel: Vec2) -> Option<(Vec2, 
     Some((if dir.is_vertical() { Vec2::new(center, mid) } else { Vec2::new(mid, center) }, dir))
 }
 
+/// Where the police block the road for a car at `pos` moving at `vel`: on
+/// its own road ahead ([`roadblock_spot`]) or, where that road crosses a
+/// bridge or ends at the coast, on a nearby road ahead ([`roadblock_nearby`]).
+/// `None` when the car is slow or there is no road ahead at all.
+pub fn roadblock_site(plan: &IslandPlan, pos: Vec2, vel: Vec2) -> Option<(Vec2, Dir)> {
+    roadblock_spot(plan, pos, vel).or_else(|| roadblock_nearby(plan, pos, vel))
+}
+
+/// The middle of a street or shore road segment (never a bridge) ahead of a
+/// car at `pos` moving at `vel`: `ROADBLOCK_NEAR` away in a straight line,
+/// within about 70 degrees of the way it moves, and no more than
+/// `ROADBLOCK_DETOUR` times that by road. The one nearest straight ahead
+/// wins. Its center point and the way along it closest to the car's.
+pub fn roadblock_nearby(plan: &IslandPlan, pos: Vec2, vel: Vec2) -> Option<(Vec2, Dir)> {
+    use crate::city::island::RoadKind;
+    if vel.length() < ROADBLOCK_MIN_SPEED {
+        return None;
+    }
+    let forward = vel.normalize();
+    let here = (pos / BLOCK).round().as_ivec2();
+    let reach = (ROADBLOCK_NEAR.end / BLOCK).ceil() as i32 + 1;
+    let mut candidates: Vec<(f32, Vec2, Dir)> = Vec::new();
+    for y in here.y - reach..=here.y + reach {
+        for x in here.x - reach..=here.x + reach {
+            let node = IVec2::new(x, y);
+            for axis in [Dir::East, Dir::North] {
+                if !matches!(plan.road(node, axis), Some(RoadKind::Street | RoadKind::Shore)) {
+                    continue;
+                }
+                let mid = IslandPlan::node_pos(node) + axis.vec() * BLOCK / 2.0;
+                let to = mid - pos;
+                let (far, ahead) = (to.length(), to.dot(forward));
+                if !ROADBLOCK_NEAR.contains(&far) || ahead < far * 0.35 {
+                    continue;
+                }
+                let dir = if axis.vec().dot(forward) >= 0.0 { axis } else { axis.left().left() };
+                // How far off straight ahead it lies.
+                candidates.push((far - ahead, mid, dir));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    candidates
+        .into_iter()
+        .take(ROADBLOCK_ROAD_CHECKS)
+        .find(|(_, mid, _)| crate::hud::minimap::route_length(&plan.route(pos, *mid)) <= mid.distance(pos) * ROADBLOCK_DETOUR)
+        .map(|(_, mid, dir)| (mid, dir))
+}
+
 /// The two cruisers of a roadblock at `center` across a road travelled along
 /// `dir`: side by side across both lanes, noses out to the curbs, slightly
 /// staggered. Positions and headings.
@@ -483,7 +566,7 @@ fn roadblocks(
         return;
     }
     let Some(car) = driver.driving.and_then(|e| cars.get(e).ok()).map(|(c, _)| c.state) else { return };
-    let Some((center, dir)) = roadblock_spot(city.plan(), car.pos, car.vel) else { return };
+    let Some((center, dir)) = roadblock_site(city.plan(), car.pos, car.vel) else { return };
     let clear = |p: Vec2| cars.iter().all(|(_, other)| other.0.distance(p) > 26.0);
     // Mid-block, or a little either way if a parked car is in the way.
     for shift in [0.0, 36.0, -36.0] {
@@ -656,15 +739,52 @@ mod tests {
         // Seen right beside where the player stands now; and by the harbour.
         let near = (at, at + Vec2::new(90.0, 0.0));
         let docks = crate::city::test_island().contacts.teo;
-        for (last, player, most) in [(last, player, 20), (near.0, near.1, 20), (docks, docks, 10)] {
+        // Inland the ring itself nearly always has a road; by the harbour basin
+        // its spots across the water are too far by road and the wider ring helps.
+        for (last, player, most) in [(last, player, 55), (near.0, near.1, 55), (docks, docks, 30)] {
             let spots: Vec<Vec2> = (0..60).filter_map(|_| dispatch_spot(plan, &mut rng, last, player)).collect();
-            assert!(spots.len() > most, "only {} spots around {last}", spots.len());
+            assert_eq!(spots.len(), 60, "a cruiser every time around {last}");
+            let in_ring = spots.iter().filter(|s| DISPATCH_RING.contains(&s.distance(last))).count();
+            assert!(in_ring >= most, "only {in_ring} in the ring around {last}");
             for spot in spots {
-                assert!((320.0..480.0).contains(&spot.distance(last)), "{spot} is {} from the last known spot", spot.distance(last));
+                assert!(DISPATCH_WIDE.contains(&spot.distance(last)), "{spot} is {} from the last known spot", spot.distance(last));
                 assert!(spot.distance(player) >= 250.0, "{spot} on top of the player");
                 assert!(plan.on_road(spot) && !plan.is_water(spot), "{spot} off the roads");
             }
         }
+    }
+
+    /// Spots on every coast (a quay edge every few blocks round the island)
+    /// and in the middle of the islet.
+    fn coast_spots() -> Vec<Vec2> {
+        let plan = plan();
+        let mut out = vec![plan.islet.world().center()];
+        for d in Dir::ALL {
+            out.extend(plan.quay_edges(d).into_iter().step_by(3));
+        }
+        out
+    }
+
+    #[test]
+    fn cruisers_still_come_on_the_coast_and_to_the_islet_and_drive_in_from_near() {
+        use crate::hud::minimap::route_length;
+        let plan = plan();
+        let mut rng = crate::util::rng::Rng::new(9);
+        let places = coast_spots();
+        assert!(places.len() > 20, "{}", places.len());
+        let (mut calls, mut near_by_road) = (0, 0);
+        for at in places {
+            for _ in 0..20 {
+                // Seen just now, where the player still is.
+                let spot = dispatch_spot(plan, &mut rng, at, at).unwrap_or_else(|| panic!("no cruiser for {at}"));
+                assert!(plan.on_road(spot) && !plan.is_water(spot) && plan.road_at(spot) != Some(crate::city::island::RoadKind::Bridge), "{spot} off the roads");
+                assert!(spot.distance(at) >= DISPATCH_CLEAR, "{spot} on top of the player at {at}");
+                calls += 1;
+                near_by_road += usize::from(route_length(&plan.route(spot, at)) <= DISPATCH_ROAD);
+            }
+        }
+        // All but the rare last-resort lane drive in from close by, not round the harbour or over a far bridge.
+        assert!(near_by_road * 100 >= calls * 95, "{near_by_road} of {calls} within {DISPATCH_ROAD} by road");
     }
 
     /// A world with the player at `player`, a cruiser at `cruiser` heading
@@ -814,6 +934,63 @@ mod tests {
         let dir = (bridge.to - bridge.from).as_vec2().normalize();
         let before = IslandPlan::node_pos(bridge.from) - dir * 60.0;
         assert_eq!(roadblock_spot(plan, before, dir * 150.0), None, "a bridge ahead");
+    }
+
+    /// A roadblock from `roadblock_site` for a car at `pos` moving at `vel`:
+    /// mid-block on a street or shore road ahead of it, in reach by road.
+    fn assert_site(pos: Vec2, vel: Vec2) -> (Vec2, Dir) {
+        use crate::city::island::RoadKind;
+        let plan = plan();
+        let (center, dir) = roadblock_site(plan, pos, vel).unwrap_or_else(|| panic!("no roadblock for {pos} {vel}"));
+        assert!(matches!(plan.road_at(center), Some(RoadKind::Street | RoadKind::Shore)), "{center} on {:?}", plan.road_at(center));
+        assert!(!plan.is_water(center));
+        let to = center - pos;
+        assert!(to.dot(vel) > 0.0, "{center} is behind the car at {pos}");
+        assert!(to.length() >= ROADBLOCK_NEAR.start && to.length() < ROADBLOCK_NEAR.end, "{} away", to.length());
+        let road = crate::hud::minimap::route_length(&plan.route(pos, center));
+        assert!(road <= to.length() * ROADBLOCK_DETOUR + 1e-3, "{road} by road for {} straight", to.length());
+        // Mid-block, across the road it stands on, so both cruisers fit.
+        let along = if dir.is_vertical() { center.y } else { center.x };
+        assert!((along.rem_euclid(BLOCK) - BLOCK / 2.0).abs() < 1e-3, "{center} not mid-block");
+        for (car, _) in roadblock_cars(center, dir) {
+            assert!(plan.on_road(car), "{car}");
+        }
+        (center, dir)
+    }
+
+    #[test]
+    fn where_the_road_ahead_ends_or_crosses_a_bridge_a_nearby_road_is_blocked() {
+        let plan = plan();
+        // Its own road ahead still comes first.
+        let n = inland_node();
+        let on_road = Vec2::new(n.x as f32 * BLOCK - 20.0, n.y as f32 * BLOCK - 100.0);
+        assert_eq!(roadblock_site(plan, on_road, Vec2::new(0.0, 200.0)), roadblock_spot(plan, on_road, Vec2::new(0.0, 200.0)));
+        // Heading for the coast: every road that ends at a north shore road.
+        let ends: Vec<IVec2> = plan
+            .nodes()
+            .iter()
+            .filter(|&n| plan.road(n, Dir::North).is_none() && plan.road(n, Dir::South).is_some() && plan.road(n - IVec2::Y, Dir::South).is_some())
+            .collect();
+        assert!(ends.len() >= 3);
+        let mut found = 0;
+        for end in &ends {
+            let coming = IslandPlan::node_pos(*end) - Vec2::new(8.0, 100.0);
+            assert_eq!(roadblock_spot(plan, coming, Vec2::new(0.0, 150.0)), None, "the road ends at {end}");
+            if roadblock_site(plan, coming, Vec2::new(0.0, 150.0)).is_some() {
+                assert_site(coming, Vec2::new(0.0, 150.0));
+                found += 1;
+            }
+        }
+        assert!(found * 4 >= ends.len() * 3, "a nearby road for only {found} of {} coast ends", ends.len());
+        // Heading onto a bridge: blocked on a road past it or beside it, never on it.
+        for bridge in &plan.bridges {
+            let dir = (bridge.to - bridge.from).as_vec2().normalize();
+            let before = IslandPlan::node_pos(bridge.from) - dir * 60.0;
+            assert_eq!(roadblock_spot(plan, before, dir * 150.0), None);
+            assert_site(before, dir * 150.0);
+        }
+        // Still nothing for a car barely moving.
+        assert_eq!(roadblock_site(plan, IslandPlan::node_pos(ends[0]) - Vec2::Y * 100.0, Vec2::new(0.0, 20.0)), None);
     }
 
     #[test]

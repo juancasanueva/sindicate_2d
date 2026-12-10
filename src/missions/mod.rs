@@ -245,14 +245,37 @@ pub fn spawn_ground_marker(commands: &mut Commands, image: &Handle<Image>, at: V
         .id()
 }
 
+/// How much longer than the far end of its range a leg may be by road: a
+/// spot across the harbour basin or the strait is near in a straight line
+/// but a long drive round, and no leg should send the player across the island.
+pub const LEG_DETOUR: f32 = 1.5;
+/// Spots in range whose road distance is worked out, at most, per pick.
+const LEG_ROAD_CHECKS: usize = 12;
+
+/// The longest way by road a leg picked `range` away may take.
+pub fn leg_road_limit(range: &Range<f32>) -> f32 {
+    range.end * LEG_DETOUR
+}
+
+/// The length of the drive from `from` to `to` along the roads.
+pub fn road_distance(plan: &IslandPlan, from: Vec2, to: Vec2) -> f32 {
+    crate::hud::minimap::route_length(&plan.route(from, to))
+}
+
 /// A point on the sidewalk in front of a land block (its south side, where
-/// the camera sees it), `range` away from `from`; in a bounded number of
-/// tries, else the nearest miss (or the sidewalk of the land block nearest `from`).
+/// the camera sees it), `range` away from `from` and no further than
+/// `leg_road_limit` by road. In a bounded number of tries (and road
+/// distances); else the one in range nearest that limit by road, else the
+/// nearest miss (or the sidewalk of the land block nearest `from`).
 pub fn sidewalk_spot(plan: &IslandPlan, rng: &mut Rng, from: Vec2, range: Range<f32>) -> Vec2 {
     let reach = (range.end / BLOCK).ceil() as i32 + 1;
+    let limit = leg_road_limit(&range);
     let here = (from / BLOCK).floor().as_ivec2();
     let spot = |b: IVec2, rng: &mut Rng| Vec2::new((b.x as f32 + 0.5) * BLOCK + rng.range_f32(-40.0, 40.0), b.y as f32 * BLOCK + ROAD_HALF + SIDEWALK / 2.0);
+    // The in-range spot least over the road limit, and the nearest miss of the range.
+    let mut long: Option<(f32, Vec2)> = None;
     let mut best: Option<(f32, Vec2)> = None;
+    let mut checks = 0;
     for _ in 0..400 {
         let b = here + IVec2::new(rng.range_i32(-reach, reach), rng.range_i32(-reach, reach));
         if !plan.is_land(b) {
@@ -262,13 +285,22 @@ pub fn sidewalk_spot(plan: &IslandPlan, rng: &mut Rng, from: Vec2, range: Range<
         let d = p.distance(from);
         let miss = (range.start - d).max(d - range.end).max(0.0);
         if miss == 0.0 {
-            return p;
-        }
-        if best.is_none_or(|(m, _)| miss < m) {
+            let over = road_distance(plan, from, p) - limit;
+            if over <= 0.0 {
+                return p;
+            }
+            if long.is_none_or(|(o, _)| over < o) {
+                long = Some((over, p));
+            }
+            checks += 1;
+            if checks >= LEG_ROAD_CHECKS {
+                break;
+            }
+        } else if best.is_none_or(|(m, _)| miss < m) {
             best = Some((miss, p));
         }
     }
-    best.map_or_else(
+    long.or(best).map_or_else(
         || {
             let nearest = plan.land_blocks().min_by(|a, b| (a.as_vec2() + 0.5).distance(from / BLOCK).total_cmp(&(b.as_vec2() + 0.5).distance(from / BLOCK))).expect("the island has land");
             spot(nearest, rng)
@@ -278,9 +310,25 @@ pub fn sidewalk_spot(plan: &IslandPlan, rng: &mut Rng, from: Vec2, range: Range<
 }
 
 /// A point mid-block on a lane of a street or shore road, `range` away from
-/// `from` (the nearest miss after a bounded number of tries), the way it runs
-/// and its road line.
+/// `from` and no further than `leg_road_limit` by road; failing that (most
+/// of the range across the water), as near as half the range's start; else
+/// the nearest miss of the range. Bounded tries and road distances. The
+/// point, the way it runs and its road line.
 pub fn lane_spot(plan: &IslandPlan, rng: &mut Rng, from: Vec2, range: Range<f32>) -> (Vec2, Dir, i32) {
+    let limit = leg_road_limit(&range);
+    for range in [range.clone(), range.start * 0.5..range.end] {
+        let checks = std::cell::Cell::new(0);
+        let near_by_road = |p: Vec2| {
+            if checks.get() >= LEG_ROAD_CHECKS {
+                return false;
+            }
+            checks.set(checks.get() + 1);
+            road_distance(plan, from, p) <= limit
+        };
+        if let Some(spot) = crate::vehicle::ai::find_lane_spot(plan, rng, from, range, 400, near_by_road) {
+            return (spot.pos, spot.dir, spot.road);
+        }
+    }
     let spot = plan.lane_spot(rng, from, range, &Dir::ALL);
     (spot.pos, spot.dir, spot.road)
 }
@@ -467,11 +515,46 @@ mod tests {
                 let p = sidewalk_spot(plan, &mut rng, from, 300.0..600.0);
                 assert!((300.0..600.0).contains(&p.distance(from)), "{from}: {p}");
                 assert!(!plan.on_road(p) && plan.is_land(crate::city::layout::block_of(p)), "{p} is not on a sidewalk");
+                // In range, or nearer (to half its start) where the range is mostly across the water.
                 let (lane, dir, road) = lane_spot(plan, &mut rng, from, 250.0..400.0);
-                assert!((250.0..400.0).contains(&lane.distance(from)) && plan.on_road(lane) && !plan.is_water(lane), "{from}: {lane}");
+                assert!((125.0..400.0).contains(&lane.distance(from)) && plan.on_road(lane) && !plan.is_water(lane), "{from}: {lane}");
+                assert!(road_distance(plan, from, lane) <= leg_road_limit(&(250.0..400.0)), "{from}: {lane} a long drive");
                 assert!(crate::vehicle::ai::Route::new(dir, road, lane).on_plan(plan));
             }
         }
+    }
+
+    /// Places a job may start from: the contacts, every coast, the islet.
+    fn starts() -> Vec<Vec2> {
+        let island = crate::city::test_island();
+        let plan = &island.plan;
+        let mut out = vec![island.city.garage_drop, island.contacts.teo, island.contacts.marta, plan.islet.world().center()];
+        for d in Dir::ALL {
+            out.extend(plan.quay_edges(d).into_iter().step_by(4).map(|e| e - d.vec() * 60.0));
+        }
+        out
+    }
+
+    #[test]
+    fn job_legs_stay_a_sensible_drive_across_water_and_bridges() {
+        let plan = &crate::city::test_island().plan;
+        let mut rng = Rng::new(8);
+        // The ranges the jobs use: chase, getaway, defend, the bomb's car and its drop.
+        let legs = [(260.0..420.0, false), (300.0..600.0, true), (280.0..520.0, true), (160.0..300.0, false), (bomb::MIN_TRIP..bomb::MIN_TRIP + 600.0, false)];
+        let (mut picks, mut within) = (0, 0);
+        for from in starts() {
+            for (range, sidewalk) in legs.iter().cloned() {
+                for _ in 0..4 {
+                    let p = if sidewalk { sidewalk_spot(plan, &mut rng, from, range.clone()) } else { lane_spot(plan, &mut rng, from, range.clone()).0 };
+                    let road = road_distance(plan, from, p);
+                    picks += 1;
+                    within += usize::from(road <= leg_road_limit(&range));
+                    // Never across the whole island, whatever the water in between.
+                    assert!(road <= leg_road_limit(&range) * 1.5, "{from} -> {p}: {road:.0} by road for {range:?}");
+                }
+            }
+        }
+        assert!(within * 100 >= picks * 97, "{within} of {picks} legs within their road limit");
     }
 
     #[test]

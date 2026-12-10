@@ -390,7 +390,8 @@ impl IslandPlan {
     pub fn try_lane_spot(&self, rng: &mut Rng, from: Vec2, range: Range<f32>, dirs: &[Dir], tries: usize, accept: impl Fn(Vec2) -> bool) -> Option<LaneSpot> {
         let reach = (range.end / BLOCK).ceil() as i32 + 1;
         for _ in 0..tries {
-            let spot = self.random_lane(rng, from, reach, dirs)?;
+            // A miss uses up one try; it must not end the search.
+            let Some(spot) = self.random_lane(rng, from, reach, dirs) else { continue };
             if range.contains(&spot.pos.distance(from)) && accept(spot.pos) {
                 return Some(spot);
             }

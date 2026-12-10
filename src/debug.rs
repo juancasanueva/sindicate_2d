@@ -6,7 +6,8 @@
 //! - `SINDICATE_DEMO=drive` gets into the nearest car and drives in a circle.
 //! - `SINDICATE_DEMO=sort` stands people around one tall building: magenta ones behind it (must be hidden), uniformed ones in front.
 //! - `SINDICATE_DEMO=sortall` puts a person every 3 units along every sidewalk (`SINDICATE_SORT_RUN=1` makes them run),
-//!   then walks the player across the whole city, row by row, so every chunk is streamed in and checked on the way.
+//!   then walks the player across the whole island, row by row, so every chunk is streamed in and checked on the way;
+//!   logs the totals (with the `zcheck` count) and quits once across.
 //! - `SINDICATE_ZCHECK=1` logs every sprite drawn over a building that should hide it.
 //! - `SINDICATE_DEMO=shoot` fires at the nearest bystander until the police turn up.
 //! - `SINDICATE_DEMO=wreck` damages the parked cars nearby: dents, smoke, and one that burns and blows up.
@@ -17,7 +18,8 @@
 //!   people, goes to five stars and shoots the helicopter down, then takes the nearest weapon
 //!   cache (logged: launches, hits, explosions, how high the bodies fly, the cache).
 //! - `SINDICATE_DEMO=heli` drives east at five stars until a roadblock goes up ahead, stops short
-//!   of it and waits under the helicopter's searchlight (logged).
+//!   of it and holds that spot under the helicopter's searchlight; patrols that come near are
+//!   sent off so it is never boxed in or busted (logged).
 //! - `SINDICATE_DEMO=missions` walks up to the contacts and plays their jobs on autopilot (logged):
 //!   Marta's chase and defend, Teo's getaway, Teo's speed bomb (blown on purpose, then retried),
 //!   and Vera's finale. `SINDICATE_MISSION=chase|defend|getaway|bomb|finale` plays only that one;
@@ -34,8 +36,10 @@
 //!   back, logging chunk loads and unloads, streaming totals and frame times, then quits.
 //!   `SINDICATE_ZOOM_OUT=1` zooms all the way out first (the widest view streaming must cover).
 //! - `SINDICATE_DEMO=escape` takes Vera's first job, steals a parked car in sight of a patrol
-//!   cruiser (one star), drives round corners out of its sight, waits for the heat to cool and
-//!   delivers the car to Vera (logged: heat, the cruiser heading for the last known spot, paid).
+//!   cruiser (one star), drives round corners out of its sight (backing off any wall it pushes
+//!   on), waits for the heat to cool (moving off if a cruiser drives at it, losing the heat again
+//!   if it comes back) and delivers the car to Vera (logged: heat, the cruiser heading for the
+//!   last known spot, paid).
 //!   No heat is set by hand; the car is driven, not moved.
 //! - `SINDICATE_DEMO=islandplan` generates the planned island, writes its plan to
 //!   `/tmp/island_plan.png` (`SINDICATE_PLAN_UNITS` world units per pixel, default 6),
@@ -72,7 +76,7 @@ impl Plugin for DebugPlugin {
                 .add_systems(Update, capture);
         }
         if std::env::var("SINDICATE_ZCHECK").is_ok() {
-            app.add_systems(Update, zcheck.after(GameSet::Present));
+            app.init_resource::<ZReports>().add_systems(Update, zcheck.after(GameSet::Present));
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("sortall") {
             app.add_systems(Update, (sweep_city.before(GameSet::Input), demo_sort_all.after(GameSet::Physics)));
@@ -966,6 +970,8 @@ fn demo_box_in(
 struct EscapeDrive {
     goal: Option<Vec2>,
     cruise: f32,
+    /// Backs the car off a wall or post it ends up pushing on.
+    unstick: crate::vehicle::ai::Unstick,
 }
 
 /// The escape demo's plan and what it has seen.
@@ -975,8 +981,9 @@ struct EscapePlan {
     since: f32,
     logged: f32,
     patrol: Option<Entity>,
-    /// The corner the car is driving to, and the two directions it zig-zags in.
+    /// The corner the car is driving to, the way it drives there, and the two directions it zig-zags in.
     corner: Vec2,
+    way: Vec2,
     zig: [Vec2; 2],
     turns: usize,
     seen: bool,
@@ -1020,6 +1027,53 @@ fn escape_setup<K>(
     None
 }
 
+/// The first corner and the zig-zag of an escape from `threat` for a car at
+/// `pos`: straight away from it along the road to the next crossing, then
+/// alternately across (away from the island's middle line) and away.
+fn escape_start(plan: &crate::city::island::IslandPlan, pos: Vec2, threat: Vec2) -> (Vec2, Vec2, [Vec2; 2]) {
+    use crate::city::layout::{BLOCK, Dir, nearest_line};
+    use crate::vehicle::ai::next_crossing;
+    let middle = plan.world_size() / 2.0;
+    let to = pos - threat;
+    let away = if to.x.abs() > to.y.abs() { Vec2::new(to.x.signum(), 0.0) } else { Vec2::new(0.0, to.y.signum()) };
+    let across = away.perp() * if pos.dot(away.perp()) > middle.dot(away.perp().abs()) { -1.0 } else { 1.0 };
+    let dir = Dir::ALL.into_iter().find(|d| d.vec() == away).unwrap_or(Dir::East);
+    let road = Vec2::new(nearest_line(pos.x) as f32, nearest_line(pos.y) as f32) * BLOCK;
+    let corner = if dir.is_vertical() { Vec2::new(road.x, next_crossing(dir, pos.y) as f32 * BLOCK) } else { Vec2::new(next_crossing(dir, pos.x) as f32 * BLOCK, road.y) };
+    (corner, away, [across, away])
+}
+
+/// The way on from the crossing at `node` for an escape: onto a street or
+/// shore road (not back the way it came, `came`), the one leading furthest
+/// from the nearest cruiser `threat` if there is one about, else the next of
+/// the zig-zag `zig` (turn `turn`), flipped where that road doesn't go on.
+fn escape_turn(plan: &crate::city::island::IslandPlan, node: IVec2, came: Vec2, threat: Option<Vec2>, zig: &mut [Vec2; 2], turn: usize) -> Vec2 {
+    use crate::city::island::{IslandPlan, RoadKind};
+    use crate::city::layout::{BLOCK, Dir};
+    let goes = |d: Vec2| Dir::ALL.iter().any(|&r| r.vec() == d && matches!(plan.road(node, r), Some(RoadKind::Street | RoadKind::Shore)));
+    if let Some(threat) = threat {
+        let at = IslandPlan::node_pos(node);
+        let best = Dir::ALL.iter().map(|d| d.vec()).filter(|&d| d != -came && goes(d)).max_by(|a, b| (at + *a * BLOCK).distance(threat).total_cmp(&(at + *b * BLOCK).distance(threat)));
+        if let Some(best) = best {
+            return best;
+        }
+    }
+    let i = turn % 2;
+    let mut dir = zig[i];
+    if !goes(dir) {
+        dir = -dir;
+        zig[i] = dir;
+    }
+    if !goes(dir) {
+        dir = zig[1 - i];
+    }
+    if !goes(dir) {
+        // A dead end of the zig-zag: any way on but back.
+        dir = Dir::ALL.iter().map(|d| d.vec()).find(|&d| d != -came && goes(d)).unwrap_or(-came);
+    }
+    dir
+}
+
 /// Takes Vera's first job, steals a parked car while a patrol cruiser down
 /// the road sees it (one star), then drives away round corners, out of its
 /// sight, until the heat is gone, and delivers the car to Vera. Nothing sets
@@ -1042,10 +1096,8 @@ fn demo_escape(
     cars: Query<(Entity, &Car, Has<crate::vehicle::TrafficDriver>, Has<crate::vehicle::PoliceDriver>), Without<Player>>,
     contacts: Query<(&crate::story::Contact, &WorldPos), Without<Player>>,
 ) {
-    use crate::city::layout::{BLOCK, Dir, nearest_line};
+    use crate::city::layout::BLOCK;
     use crate::story::{Contact, Job};
-    let middle = city.plan().world_size() / 2.0;
-    use crate::vehicle::ai::next_crossing;
     let now = time.elapsed_secs();
     let (player, mut pos) = player.into_inner();
     keys.release(KeyCode::KeyE);
@@ -1124,18 +1176,8 @@ fn demo_escape(
             let (Some(car), Some(patrol)) = (car, patrol) else { return };
             info!("escape demo: stole the car in sight of the patrol: heat {:.2} ({} star)", heat.level, heat.stars());
             // Away from the patrol along the road, then turn off it at each corner.
-            let to = car.pos - patrol;
-            let away = if to.x.abs() > to.y.abs() { Vec2::new(to.x.signum(), 0.0) } else { Vec2::new(0.0, to.y.signum()) };
-            let across = away.perp() * if car.pos.dot(away.perp()) > middle.dot(away.perp().abs()) { -1.0 } else { 1.0 };
-            let dir = Dir::ALL.into_iter().find(|d| d.vec() == away).unwrap_or(Dir::East);
-            let road = Vec2::new(nearest_line(car.pos.x) as f32, nearest_line(car.pos.y) as f32) * BLOCK;
-            let corner = if dir.is_vertical() {
-                Vec2::new(road.x, next_crossing(dir, car.pos.y) as f32 * BLOCK)
-            } else {
-                Vec2::new(next_crossing(dir, car.pos.x) as f32 * BLOCK, road.y)
-            };
-            plan.corner = corner;
-            plan.zig = [across, away];
+            let (corner, way, zig) = escape_start(city.plan(), car.pos, patrol);
+            (plan.corner, plan.way, plan.zig) = (corner, way, zig);
             drive.goal = Some(corner);
             drive.cruise = 250.0;
             info!("escape demo: driving off, first corner {corner:.0}");
@@ -1149,20 +1191,12 @@ fn demo_escape(
                 return;
             }
             if car.pos.distance(plan.corner) < 30.0 {
-                // Round the corner: alternate the two directions, on streets that exist.
-                let roads = city.plan();
+                // Round the corner: zig-zag (out of sight after every turn), on roads that exist.
                 let node = (plan.corner / BLOCK).round().as_ivec2();
-                let goes = |d: Vec2| Dir::ALL.iter().any(|&r| r.vec() == d && roads.road(node, r) == Some(crate::city::island::RoadKind::Street));
-                let i = plan.turns % 2;
-                let mut dir = plan.zig[i];
-                if !goes(dir) {
-                    dir = -dir;
-                    plan.zig[i] = dir;
-                }
-                if !goes(dir) {
-                    dir = plan.zig[1 - i];
-                }
-                plan.corner += dir * BLOCK;
+                let turns = plan.turns;
+                let way = escape_turn(city.plan(), node, plan.way, None, &mut plan.zig, turns);
+                plan.way = way;
+                plan.corner += way * BLOCK;
                 plan.turns += 1;
                 drive.goal = Some(plan.corner);
                 info!("escape demo t={now:.1}: turned at {:.0}, next corner {:.0}", car.pos, plan.corner);
@@ -1180,11 +1214,33 @@ fn demo_escape(
             let drop = city.0.garage_drop;
             let far = car.pos.distance(drop);
             // Called-off cruisers drive away and are gone past 320: touching one brings the heat back.
-            let police_near = cars.iter().any(|(_, c, _, police)| police && c.state.pos.distance(car.pos) < 360.0);
-            if heat.level > 0.0 || police_near {
-                // Something brought the heat back on the way, or the police are still about: wait it out.
-                drive.goal = Some(car.pos);
-                drive.cruise = 0.0;
+            let nearest = cars
+                .iter()
+                .filter(|(.., police)| *police)
+                .map(|(_, c, ..)| c.state.pos)
+                .min_by(|a, b| a.distance(car.pos).total_cmp(&b.distance(car.pos)))
+                .filter(|p| p.distance(car.pos) < 360.0);
+            if heat.level > 0.0 {
+                // Something brought the heat back on the way: lose it again round corners.
+                let threat = nearest.or(last.pos).unwrap_or(car.pos - Vec2::from_angle(car.heading) * 50.0);
+                let (corner, way, zig) = escape_start(city.plan(), car.pos, threat);
+                (plan.corner, plan.way, plan.zig) = (corner, way, zig);
+                drive.goal = Some(corner);
+                drive.cruise = 250.0;
+                info!("escape demo t={now:.1}: heat back ({:.2}); driving off again, first corner {corner:.0}", heat.level);
+                next(&mut plan, 4);
+            } else if let Some(threat) = nearest {
+                // The police are still about: wait it out, but don't sit where one drives into the car.
+                if threat.distance(car.pos) < 160.0 {
+                    let node = city.plan().nearest_node(car.pos);
+                    let turns = plan.turns;
+                    let way = escape_turn(city.plan(), node, Vec2::ZERO, Some(threat), &mut plan.zig, turns);
+                    drive.goal = Some(crate::city::island::IslandPlan::node_pos(node) + way * BLOCK);
+                    drive.cruise = 140.0;
+                } else {
+                    drive.goal = Some(car.pos);
+                    drive.cruise = 0.0;
+                }
             } else {
                 drive.goal = Some(drop);
                 drive.cruise = if far < 110.0 { ((far - 6.0) * 1.2).clamp(0.0, 200.0) } else { 200.0 };
@@ -1233,7 +1289,8 @@ fn demo_escape(
 /// right-hand lane, slowing for cars ahead like traffic does: a crash would
 /// add heat the demo never asked for.
 fn escape_autopilot(
-    drive: Res<EscapeDrive>,
+    time: Res<Time>,
+    mut drive: ResMut<EscapeDrive>,
     (city, clock): (Res<crate::city::City>, Res<crate::city::SignalClock>),
     player: Single<&Player>,
     mut cars: Query<(Entity, &mut Car)>,
@@ -1295,21 +1352,30 @@ fn escape_autopilot(
     if across && to_line > 0.0 && to_line < 140.0 {
         input.throttle = input.throttle.min(crate::vehicle::ai::brake_for(&car.state, to_line));
     }
-    car.input = input;
+    // Pushing on a wall or a post (or pinned by a cruiser): back off and go round.
+    let speed = car.state.vel.length();
+    car.input = drive.unstick.drive(input, speed, crate::game::dt(&time));
 }
 
-/// Gets in a car, sets five stars, drives east along a road until a
-/// roadblock is up ahead, stops short of it and sits under the searchlight.
+/// Police cars driving about (not parked at a roadblock).
+type Patrols = (With<crate::vehicle::PoliceDriver>, Without<crate::crime::Roadblock>, Without<Player>);
+
+/// Gets in a car, sets five stars once it is on a long street (so the
+/// helicopter is called there), drives east until a roadblock is up ahead,
+/// stops short of it and holds that spot under the searchlight. Patrol
+/// cruisers that come within 250 are sent off (despawned, logged): the demo
+/// shows the roadblock and the helicopter, not a box-in and a bust.
 #[allow(clippy::too_many_arguments)]
 fn demo_heli(
+    mut commands: Commands,
     time: Res<Time>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
-    mut step: Local<u32>,
-    mut logged: Local<f32>,
+    (mut step, mut logged, mut hold, mut sent_off): (Local<u32>, Local<f32>, Local<Option<Vec2>>, Local<usize>),
     (mut heat, city): (ResMut<crate::crime::Heat>, Res<crate::city::City>),
     mut dialogue: ResMut<crate::story::Dialogue>,
     player: Single<(&Player, &mut WorldPos)>,
     mut cars: Query<&mut Car, Without<Player>>,
+    patrols: Query<(Entity, &WorldPos), Patrols>,
     blocks: Query<&WorldPos, (With<crate::crime::Roadblock>, Without<Player>)>,
     helis: Query<&crate::heli::Helicopter>,
 ) {
@@ -1336,7 +1402,15 @@ fn demo_heli(
     let now = time.elapsed_secs();
     let (player, mut pos) = player.into_inner();
     keys.release(KeyCode::KeyE);
-    heat.level = crate::crime::MAX_HEAT;
+    if *step >= 2 {
+        heat.level = crate::crime::MAX_HEAT;
+        for (patrol, at) in &patrols {
+            if at.0.distance(pos.0) < 250.0 {
+                commands.entity(patrol).despawn();
+                *sent_off += 1;
+            }
+        }
+    }
     // Vera's opening lines would cover the view.
     while dialogue.line().is_some() {
         dialogue.advance();
@@ -1373,8 +1447,16 @@ fn demo_heli(
         }
         (3, Some(entity)) if cars.get(entity).is_ok_and(|c| c.state.forward_speed() < 5.0) => {
             keys.release(KeyCode::KeyS);
-            info!("heli demo: stopped at {}", pos.0);
+            *hold = Some(pos.0);
+            info!("heli demo: stopped at {}, holding there", pos.0);
             *step = 4;
+        }
+        (4, Some(entity)) => {
+            // Hold the spot: nothing (a cruiser's nudge, the slope of a brake) moves it on.
+            if let (Some(spot), Ok(mut car)) = (*hold, cars.get_mut(entity)) {
+                car.state = crate::vehicle::physics::CarState::new(spot, 0.0);
+                car.input = Default::default();
+            }
         }
         _ => {}
     }
@@ -1383,10 +1465,11 @@ fn demo_heli(
         let blocks: Vec<String> = blocks.iter().map(|b| format!("{:.0}", b.0)).collect();
         for heli in &helis {
             info!(
-                "heli demo t={now:.0}: player {:.0}, roadblock {blocks:?}, helicopter over {:.0}, spot {:.0} away from the player",
+                "heli demo t={now:.0}: player {:.0}, roadblock {blocks:?}, helicopter over {:.0}, spot {:.0} away from the player; patrols sent off {}",
                 pos.0,
                 heli.ground,
-                heli.spot.distance(pos.0)
+                heli.spot.distance(pos.0),
+                *sent_off
             );
         }
     }
@@ -1688,14 +1771,17 @@ fn along_path(path: &[Vec2], mut distance: f32) -> Option<(Vec2, Vec2)> {
 }
 
 /// How fast the sortall sweep goes, in units a second, starting a second in:
-/// about 30 s across today's 9 x 9 grid, about three minutes over the island.
+/// about three and a half minutes over the island.
 const SWEEP_SPEED: f32 = 370.0;
 
 /// Walks the player across the whole city for the sortall check, so every
-/// part of it is streamed in (and `zcheck`ed) on the way.
+/// part of it is streamed in (and `zcheck`ed) on the way; logs the totals
+/// once across and quits a second later (unless a screenshot is pending).
+#[allow(clippy::too_many_arguments)]
 fn sweep_city(
     time: Res<Time>,
-    mut done: Local<bool>,
+    mut done: Local<Option<f32>>,
+    (capture, reports, mut exit): (Option<Res<Capture>>, Option<Res<ZReports>>, MessageWriter<AppExit>),
     mut dialogue: ResMut<crate::story::Dialogue>,
     mut heat: ResMut<crate::crime::Heat>,
     (streamer, city): (Res<crate::city::stream::Streamer>, Res<crate::city::City>),
@@ -1706,22 +1792,29 @@ fn sweep_city(
         dialogue.advance();
     }
     let now = time.elapsed_secs();
-    if *done || now < 1.0 {
+    if let Some(at) = *done {
+        if now > at + 1.0 && capture.is_none() {
+            exit.write(AppExit::Success);
+        }
+        return;
+    }
+    if now < 1.0 {
         return;
     }
     let path = sweep_path(city.plan());
     match along_path(&path, (now - 1.0) * SWEEP_SPEED) {
         Some((at, _)) => player.into_inner().0 = at,
         None => {
-            *done = true;
+            *done = Some(now);
             let stats = streamer.stats;
             info!(
-                "sortall: swept the city in {:.1} s; chunks loaded {} unloaded {} (late {}), {} loaded now",
+                "sortall: swept the city in {:.1} s; chunks loaded {} unloaded {} (late {}), {} loaded now; zcheck reports {}",
                 now - 1.0,
                 stats.loads,
                 stats.unloads,
                 stats.late,
-                stats.loaded
+                stats.loaded,
+                reports.map_or_else(|| "off".to_string(), |r| r.0.to_string())
             );
         }
     }
@@ -1877,14 +1970,18 @@ fn demo_stream(
 
 type Checked<'a> = (Entity, &'a WorldPos, &'a crate::stacking::render::Depth, &'a Transform, Option<&'a Name>);
 
+/// How many sprites `zcheck` found drawn over a building that should hide them.
+#[derive(Resource, Default)]
+struct ZReports(usize);
+
 /// Logs every sprite drawn over a building that should hide it.
 fn zcheck(
-    mut reported: Local<usize>,
+    mut reported: ResMut<ZReports>,
     images: Res<Assets<Image>>,
     buildings: Query<(&crate::city::Building, &Sprite)>,
     things: Query<Checked, Without<crate::city::Building>>,
 ) {
-    if *reported > 40 {
+    if reported.0 > 40 {
         return;
     }
     let opaque = |b: &crate::city::Building, sprite: &Sprite, p: Vec2| -> bool {
@@ -1905,7 +2002,7 @@ fn zcheck(
             if crate::city::in_front_of(b.rect, pos.0) || transform.translation.z < b.depth || !opaque(b, sprite, body) {
                 continue;
             }
-            *reported += 1;
+            reported.0 += 1;
             let overlaps: Vec<_> = buildings
                 .iter()
                 .filter(|(o, _)| o.screen_rect.contains(body))
