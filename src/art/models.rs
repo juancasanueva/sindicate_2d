@@ -67,6 +67,17 @@ pub mod palette {
     /// Cutwater: corrugated sheet.
     pub const DOCKS_WALLS: [Voxel; 4] =
         [Voxel::solid(80, 86, 92), Voxel::solid(102, 72, 54), Voxel::solid(62, 84, 78), Voxel::solid(72, 76, 100)];
+    /// Saltgarden: limestone, lime-wash and faded ochre.
+    pub const SALTGARDEN_WALLS: [Voxel; 4] =
+        [Voxel::solid(176, 166, 140), Voxel::solid(190, 184, 168), Voxel::solid(168, 138, 96), Voxel::solid(150, 150, 132)];
+    /// Saltgarden's garden walls, terracotta roofs, shutters and greenery.
+    pub const GARDEN_WALL: Voxel = Voxel::solid(124, 116, 98);
+    pub const GARDEN_COPING: Voxel = Voxel::solid(150, 142, 120);
+    pub const TERRACOTTA: [Voxel; 2] = [Voxel::solid(150, 70, 46), Voxel::solid(126, 58, 40)];
+    pub const SHUTTER: Voxel = Voxel::solid(46, 92, 72);
+    pub const LAWN: Voxel = Voxel::solid(34, 58, 38);
+    pub const HEDGE: Voxel = Voxel::solid(40, 82, 48);
+    pub const HEDGE_DARK: Voxel = Voxel::solid(28, 62, 38);
     pub const CONTAINERS: [Voxel; 7] = [
         Voxel::solid(150, 58, 40),
         Voxel::solid(38, 86, 130),
@@ -581,6 +592,7 @@ pub fn district_walls(district: District) -> &'static [Voxel] {
         District::KettleRow => &KETTLE_WALLS,
         District::LanternMile => &LANTERN_WALLS,
         District::Cutwater => &DOCKS_WALLS,
+        District::Saltgarden => &SALTGARDEN_WALLS,
     }
 }
 
@@ -637,6 +649,15 @@ impl Windows {
                 colors: &SHED_LIT,
                 dark: Voxel::solid(26, 30, 40),
             },
+            // Tall shuttered windows, dim lamplight behind few of them.
+            District::Saltgarden => Self {
+                width: 2,
+                step: 6,
+                rows: (1, 6),
+                lit: (0.12, 0.3),
+                colors: &SASH_LIT,
+                dark: Voxel::solid(40, 36, 40),
+            },
         }
     }
 }
@@ -650,6 +671,9 @@ impl Windows {
 pub fn building(w: usize, d: usize, floors: usize, district: District, rng: &mut Rng) -> VoxelModel {
     use palette::*;
     const FLOOR: usize = 8;
+    if district == District::Saltgarden {
+        return villa(w, d, floors, rng);
+    }
     let mast = district == District::Glasshill && floors >= 12;
     let h = floors * FLOOR + 5 + if mast { 22 } else { 0 };
     let mut m = VoxelModel::new(w, d, h);
@@ -755,7 +779,7 @@ pub fn building(w: usize, d: usize, floors: usize, district: District, rng: &mut
                 x += 26;
             }
         }
-        District::KettleRow => {}
+        District::KettleRow | District::Saltgarden => {}
     }
 
     // Upright neon signs, only on the walls the camera sees: south (+y) and
@@ -806,6 +830,141 @@ pub fn building(w: usize, d: usize, floors: usize, district: District, rng: &mut
         m.fill(cx - 2, cx + 1, cy - 2, cy + 1, top + 1, top + 3, ROOF_DETAIL);
         m.fill(cx - 1, cx, cy - 1, cy, top + 4, top + 20, POLE);
         m.fill(cx - 1, cx, cy - 1, cy, top + 21, top + 21, Voxel::glow(255, 50, 60));
+    }
+    m
+}
+
+/// A Saltgarden lot: a stone villa of `floors` floors set back in a walled
+/// garden, lime-washed or ochre walls with tall green-shuttered windows, a
+/// terracotta hip roof, lawn, hedges and shrubs between the villa and the
+/// garden wall, and a lit gate in the wall on the street sides (south and east).
+fn villa(w: usize, d: usize, floors: usize, rng: &mut Rng) -> VoxelModel {
+    use palette::*;
+    const FLOOR: i32 = 8;
+    const ROOF_LAYERS: i32 = 5;
+    let top = floors as i32 * FLOOR;
+    let mut m = VoxelModel::new(w, d, (top + ROOF_LAYERS) as usize);
+    let (wi, di) = (w as i32, d as i32);
+    // The garden: lawn inside a wall two voxels thick and five high, with coping.
+    m.fill(0, wi - 1, 0, di - 1, 0, 0, LAWN);
+    for (x0, x1, y0, y1) in [(0, wi - 1, 0, 1), (0, wi - 1, di - 2, di - 1), (0, 1, 0, di - 1), (wi - 2, wi - 1, 0, di - 1)] {
+        m.fill(x0, x1, y0, y1, 0, 4, GARDEN_WALL);
+        m.fill(x0, x1, y0, y1, 5, 5, GARDEN_COPING);
+    }
+    // A gate in the south and east walls, a lamp over it.
+    const GATE: Voxel = Voxel::solid(64, 44, 32);
+    const GATE_LAMP: Voxel = Voxel::glow(255, 196, 120);
+    let (gx, gy) = (wi / 2, di / 2);
+    m.fill(gx - 3, gx + 2, di - 2, di - 1, 1, 5, GATE);
+    m.fill(gx - 4, gx - 4, di - 2, di - 1, 6, 6, GATE_LAMP);
+    m.fill(wi - 2, wi - 1, gy - 3, gy + 2, 1, 5, GATE);
+    m.fill(wi - 2, wi - 1, gy - 4, gy - 4, 6, 6, GATE_LAMP);
+    // The villa, set back from the wall on every side.
+    let inset = (wi.min(di) / 6).clamp(5, 14);
+    let (x0, x1, y0, y1) = (inset, wi - 1 - inset, inset, di - 1 - inset);
+    let wall = *rng.pick(district_walls(District::Saltgarden));
+    let style = Windows::of(District::Saltgarden);
+    let lit_share = rng.range_f32(style.lit.0, style.lit.1);
+    let lamp = *rng.pick(style.colors);
+    m.fill(x0, x1, y0, y1, 0, top - 1, wall);
+    // A stone plinth and a cornice band.
+    let band = |m: &mut VoxelModel, z0: i32, z1: i32, v: Voxel| {
+        m.fill(x0, x1, y0, y0, z0, z1, v);
+        m.fill(x0, x1, y1, y1, z0, z1, v);
+        m.fill(x0, x0, y0, y1, z0, z1, v);
+        m.fill(x1, x1, y0, y1, z0, z1, v);
+    };
+    band(&mut m, 0, 1, tone(wall, 0.78));
+    band(&mut m, top - 1, top - 1, tone(wall, 1.12));
+    for floor in 0..floors as i32 {
+        let (z_lo, z_hi) = (floor * FLOOR + style.rows.0, floor * FLOOR + style.rows.1);
+        let window = |m: &mut VoxelModel, rng: &mut Rng, a: i32, wall_x: Option<i32>, wall_y: Option<i32>| {
+            let pane = if rng.chance(lit_share) { lamp } else { style.dark };
+            match (wall_x, wall_y) {
+                (None, Some(y)) => {
+                    m.fill(a, a + style.width - 1, y, y, z_lo, z_hi, pane);
+                    m.fill(a - 1, a - 1, y, y, z_lo, z_hi, SHUTTER);
+                    m.fill(a + style.width, a + style.width, y, y, z_lo, z_hi, SHUTTER);
+                }
+                (Some(x), None) => {
+                    m.fill(x, x, a, a + style.width - 1, z_lo, z_hi, pane);
+                    m.fill(x, x, a - 1, a - 1, z_lo, z_hi, SHUTTER);
+                    m.fill(x, x, a + style.width, a + style.width, z_lo, z_hi, SHUTTER);
+                }
+                _ => {}
+            }
+        };
+        let mut x = x0 + 3;
+        while x + style.width + 1 < x1 {
+            window(&mut m, rng, x, None, Some(y1));
+            window(&mut m, rng, x, None, Some(y0));
+            x += style.step;
+        }
+        let mut y = y0 + 3;
+        while y + style.width + 1 < y1 {
+            window(&mut m, rng, y, Some(x1), None);
+            window(&mut m, rng, y, Some(x0), None);
+            y += style.step;
+        }
+    }
+    // Very little neon: now and then a small lit name over the door.
+    if rng.chance(District::Saltgarden.rules().neon * 4.0) {
+        let tube = *rng.pick(&NEON);
+        let mid = (x0 + x1) / 2;
+        m.fill(mid - 3, mid + 3, y1, y1, FLOOR - 2, FLOOR - 1, tube);
+    }
+    // A terracotta hip roof stepping in, a ridge along the longer side.
+    for k in 0..ROOF_LAYERS {
+        let (a0, a1, b0, b1) = (x0 - 1 + k, x1 + 1 - k, y0 - 1 + k, y1 + 1 - k);
+        if a0 > a1 || b0 > b1 {
+            break;
+        }
+        let tile = TERRACOTTA[(k % 2) as usize];
+        m.fill(a0, a1, b0, b1, top + k, top + k, tile);
+    }
+    // Hedges along the inside of the wall, shrubs and a fig or two in the garden.
+    let garden = |x: i32, y: i32| x >= 2 && y >= 2 && x < wi - 2 && y < di - 2 && !(x >= x0 - 1 && x <= x1 + 1 && y >= y0 - 1 && y <= y1 + 1);
+    for x in 2..wi - 2 {
+        for y in 2..di - 2 {
+            if garden(x, y) && (x == 2 || y == 2 || x == wi - 3 || y == di - 3) && rng.chance(0.85) {
+                let h = rng.range_i32(2, 4);
+                m.fill(x, x, y, y, 1, h, if (x + y) % 3 == 0 { HEDGE_DARK } else { HEDGE });
+            }
+        }
+    }
+    for _ in 0..rng.range_i32(2, 5) {
+        let (x, y) = (rng.range_i32(3, wi - 4), rng.range_i32(3, di - 4));
+        if !garden(x, y) || !garden(x + 1, y + 1) {
+            continue;
+        }
+        let r = rng.range_i32(2, 4);
+        let h = rng.range_i32(7, 14);
+        m.fill(x, x, y, y, 1, h - r, PALM_TRUNK);
+        for z in h - r..=h + r / 2 {
+            let rr = r - ((z - h).abs() * 2) / 3;
+            for dy in -rr..=rr {
+                for dx in -rr..=rr {
+                    if dx * dx + dy * dy <= rr * rr && garden(x + dx, y + dy) {
+                        m.set(x + dx, y + dy, z, Some(if (dx + dy + z) % 4 == 0 { HEDGE_DARK } else { HEDGE }));
+                    }
+                }
+            }
+        }
+    }
+    m
+}
+
+/// A stone garden urn on a pedestal, a clipped round shrub in it.
+pub fn urn() -> VoxelModel {
+    use palette::*;
+    let mut m = VoxelModel::new(8, 8, 15);
+    m.fill(2, 5, 2, 5, 0, 1, GARDEN_WALL);
+    m.fill(3, 4, 3, 4, 2, 3, GARDEN_WALL);
+    m.fill(1, 6, 1, 6, 4, 7, GARDEN_COPING);
+    m.fill(2, 5, 2, 5, 4, 4, GARDEN_WALL);
+    for z in 8..15 {
+        let r = if z == 8 || z == 14 { 1 } else { 2 };
+        m.fill(3 - r + 1, 4 + r - 1, 3 - r + 1, 4 + r - 1, z, z, if z % 3 == 0 { HEDGE_DARK } else { HEDGE });
     }
     m
 }
@@ -1174,7 +1333,7 @@ fn water_tower(w: usize, d: usize, rng: &mut Rng) -> VoxelModel {
     m
 }
 
-/// A barge moored in the Cut, bow at +y: a dark hull with a red waterline,
+/// A barge moored in the harbour, bow at +y: a dark hull with a red waterline,
 /// containers on deck, a lit wheelhouse at the stern and a mast light.
 pub fn barge(rng: &mut Rng) -> VoxelModel {
     const W: i32 = 40;
@@ -1415,6 +1574,33 @@ mod tests {
                 assert!(district_walls(district).contains(&core), "{district:?} seed {seed}: {core:?}");
             }
         }
+    }
+
+    #[test]
+    fn saltgarden_builds_villas_in_walled_gardens_not_kettle_row_brick() {
+        for seed in 0..10 {
+            let (w, d) = (64, 56);
+            let villa = building_fn(w, d, 3, District::Saltgarden, seed);
+            let brick = building_fn(w, d, 3, District::KettleRow, seed);
+            assert_ne!(villa.to_slice_sheet(), brick.to_slice_sheet(), "seed {seed}: the same as Kettle Row");
+            let count = |m: &VoxelModel, want: &dyn Fn(Voxel) -> bool| {
+                (0..m.h).flat_map(|z| (0..m.d).flat_map(move |y| (0..m.w).map(move |x| (x, y, z)))).filter(|&(x, y, z)| m.get(x, y, z).is_some_and(want)).count()
+            };
+            // A garden wall round the lot, low; lawn and hedges inside; a terracotta roof over the villa.
+            assert!([(0, 0), (w - 1, d - 1), (w / 4, 0), (0, d / 3)].iter().all(|&(x, y)| villa.get(x, y, 2) == Some(palette::GARDEN_WALL)));
+            assert!(villa.get(0, 0, 7).is_none(), "the garden wall is low");
+            assert!(count(&villa, &|v| palette::TERRACOTTA.contains(&v)) > 100);
+            assert!(count(&villa, &|v| v == palette::HEDGE || v == palette::HEDGE_DARK) > 20);
+            assert!(count(&villa, &|v| v == palette::SHUTTER) > 10, "shuttered windows");
+            assert_eq!(count(&brick, &|v| palette::TERRACOTTA.contains(&v)), 0);
+            // Two to four floors under the roof, and next to no neon.
+            assert_eq!(villa.h, 3 * 8 + 5);
+            assert_eq!(count(&villa, &|v| v == palette::SIGN_BACK), 0);
+        }
+        assert_eq!(District::Saltgarden.rules().floors.0, 2);
+        assert_eq!(District::Saltgarden.rules().tall_floors.1, 4);
+        let urn = urn();
+        assert!(urn.w <= 12 && urn.h <= 20 && urn.get(3, 3, 0).is_some());
     }
 
     #[test]

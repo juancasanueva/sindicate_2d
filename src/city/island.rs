@@ -1,26 +1,27 @@
-//! The island (planned: the game still runs on today's city, `layout.rs`, until
-//! the switch). A fixed, seeded island of about 25×25 blocks with water all
-//! around: an organic coastline over the block grid, a shore road along it,
-//! a sheltered harbour basin for the docks, and a small islet off the east
-//! coast joined by two straight road bridges. Pure data, like `layout.rs`,
-//! and built from the same pieces: roads run on the grid lines `k * BLOCK`,
-//! blocks lie between them, and every land block is ringed by roads.
+//! The island the game runs on. A fixed, seeded island of about 25×25 blocks
+//! with water all around: an organic coastline over the block grid, a shore
+//! road along it, a sheltered harbour basin for the docks, and a small islet
+//! off the east coast joined by two straight road bridges. Pure data, like
+//! `layout.rs`, and built from the same pieces: roads run on the grid lines
+//! `k * BLOCK`, blocks lie between them, and every land block is ringed by roads.
 //!
 //! - [`IslandPlan`]: the land mask, the roads (every grid segment that borders
-//!   land, plus the bridges), the water and the quays, and the quarter of
+//!   land, plus the bridges), the water and the quays, and the district of
 //!   every block (`coast.rs` draws the coastline).
 //! - [`IslandLayout`]: the plan with everything placed on it by rules, as a
-//!   [`CityLayout`](super::layout::CityLayout) the game already knows how to
-//!   draw (`fill.rs`).
+//!   [`CityLayout`](super::layout::CityLayout) the game draws (`fill.rs`).
+//! - `roads.rs`: driving and walking on the plan: routes along the roads that
+//!   exist, spots on lanes and sidewalks, the way ashore from the water.
 //! - `picture.rs`: the plan as a PNG, for looking at (`SINDICATE_DEMO=islandplan`).
 
 use bevy::math::{IVec2, Rect, Vec2};
 
-use super::layout::{BLOCK, Dir, District, DistrictRules, QUAY, ROAD_HALF};
+use super::layout::{BLOCK, Dir, District, QUAY, ROAD_HALF};
 
 mod coast;
 mod fill;
 pub mod picture;
+pub mod roads;
 #[cfg(test)]
 mod tests;
 
@@ -42,59 +43,6 @@ pub const RAIL: f32 = 3.0;
 pub const SHORE: f32 = ROAD_HALF + QUAY;
 /// From a bridge's center line to the outside of its railing, where the water starts.
 pub const BRIDGE_HALF: f32 = ROAD_HALF + RAIL;
-
-/// The parts of the island, each building its own way: the four districts of
-/// the city, and Saltgarden on the islet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Quarter {
-    City(District),
-    /// The islet: the old quarantine station, now walled gardens and quiet
-    /// stone villas behind fig trees.
-    Saltgarden,
-}
-
-/// Saltgarden's rules: low, leafy, dark and quiet.
-pub const SALTGARDEN: DistrictRules = DistrictRules {
-    name: "SALTGARDEN",
-    tagline: "walled gardens on the old quarantine isle",
-    floors: (2, 3),
-    tall_floors: (3, 4),
-    tall_share: 0.1,
-    neon: 0.05,
-    parking: 0.05,
-    yards: 0.0,
-    split: [1, 2, 2],
-};
-
-impl Quarter {
-    pub const ALL: [Quarter; 5] = [
-        Quarter::City(District::Glasshill),
-        Quarter::City(District::KettleRow),
-        Quarter::City(District::LanternMile),
-        Quarter::City(District::Cutwater),
-        Quarter::Saltgarden,
-    ];
-
-    pub fn rules(self) -> &'static DistrictRules {
-        match self {
-            Quarter::City(d) => d.rules(),
-            Quarter::Saltgarden => &SALTGARDEN,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        self.rules().name
-    }
-
-    /// The district whose art and street furniture its buildings use. Saltgarden
-    /// borrows Kettle Row's low brick until it has art of its own (with the switch).
-    pub fn art(self) -> District {
-        match self {
-            Quarter::City(d) => d,
-            Quarter::Saltgarden => District::KettleRow,
-        }
-    }
-}
 
 /// A rectangle of blocks, `min` inclusive, `max` exclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,8 +172,8 @@ pub struct IslandPlan {
     /// The islet's blocks.
     pub islet: Blocks,
     pub bridges: Vec<Bridge>,
-    /// Every block's quarter: its own for land, the nearest land block's for water.
-    quarters: Vec<Quarter>,
+    /// Every block's district: its own for land, the nearest land block's for water.
+    quarters: Vec<District>,
     /// The open water in each block (none in land blocks), quays and bridges cut out.
     water: Vec<Vec<Rect>>,
 }
@@ -275,14 +223,14 @@ impl IslandPlan {
         self.basin.contains(b) || self.entrance.contains(b)
     }
 
-    /// A land block's quarter.
-    pub fn quarter(&self, b: IVec2) -> Option<Quarter> {
+    /// A land block's district (its quarter of the island).
+    pub fn quarter(&self, b: IVec2) -> Option<District> {
         self.is_land(b).then(|| self.quarters[self.index(b).unwrap()])
     }
 
-    /// The quarter of the block `p` lies in, or of the nearest land block (on
+    /// The district of the block `p` lies in, or of the nearest land block (on
     /// the quays and the water); off the map, the nearest block's.
-    pub fn quarter_at(&self, p: Vec2) -> Quarter {
+    pub fn quarter_at(&self, p: Vec2) -> District {
         let b = super::layout::block_of(p).clamp(IVec2::ZERO, self.size - 1);
         self.quarters[self.index(b).unwrap()]
     }
@@ -317,6 +265,17 @@ impl IslandPlan {
         }
     }
 
+    /// The district someone at `p` is in, or `None` on a road: roads are where
+    /// districts meet, so only stepping onto a sidewalk, a lot or a quay counts.
+    pub fn district_entered(&self, p: Vec2) -> Option<District> {
+        (!self.on_road(p)).then(|| self.quarter_at(p))
+    }
+
+    /// Every road node of the map (grid line crossings), roads or not.
+    pub fn nodes(&self) -> Blocks {
+        Blocks { min: IVec2::ZERO, max: self.size + 1 }
+    }
+
     /// How many roads meet at a node.
     pub fn degree(&self, node: IVec2) -> usize {
         Dir::ALL.iter().filter(|&&d| self.road(node, d).is_some()).count()
@@ -346,14 +305,28 @@ impl IslandPlan {
 
     /// True on a road surface (bridge decks included).
     pub fn on_road(&self, p: Vec2) -> bool {
+        self.road_at(p).is_some()
+    }
+
+    /// What road surface `p` is on, if any: in a crossing, a street if one
+    /// meets there (else what does).
+    pub fn road_at(&self, p: Vec2) -> Option<RoadKind> {
         let node = (p / BLOCK).round().as_ivec2();
         let off = (p - node.as_vec2() * BLOCK).abs();
         match (off.x <= ROAD_HALF, off.y <= ROAD_HALF) {
-            (true, true) => self.degree(node) > 0,
-            (true, false) => self.road_north(IVec2::new(node.x, (p.y / BLOCK).floor() as i32)).is_some(),
-            (false, true) => self.road_east(IVec2::new((p.x / BLOCK).floor() as i32, node.y)).is_some(),
-            _ => false,
+            (true, true) => {
+                let kinds = Dir::ALL.map(|d| self.road(node, d));
+                kinds.iter().flatten().copied().min_by_key(|k| *k as u8)
+            }
+            (true, false) => self.road_north(IVec2::new(node.x, (p.y / BLOCK).floor() as i32)),
+            (false, true) => self.road_east(IVec2::new((p.x / BLOCK).floor() as i32, node.y)),
+            _ => None,
         }
+    }
+
+    /// True if the ground at `p` shows water: open water, or the sea past the map's edge.
+    pub fn shows_water(&self, p: Vec2) -> bool {
+        self.index(super::layout::block_of(p)).is_none() || self.is_water(p)
     }
 
     /// True in open water: a water block, past the quays and bridge railings.
@@ -369,7 +342,8 @@ impl IslandPlan {
         self.index(b).is_some() && !self.is_land(b) && !self.is_water(p) && !self.on_road(p) && !self.on_rail(p)
     }
 
-    fn on_rail(&self, p: Vec2) -> bool {
+    /// True on a bridge railing.
+    pub fn on_rail(&self, p: Vec2) -> bool {
         self.bridges.iter().flat_map(|b| b.rails()).any(|r| r.contains(p))
     }
 

@@ -1,10 +1,11 @@
 //! Rain: streaks that fall across the view, splash on the street and ring
-//! the puddles and the Cut; glints of light rippling on the water.
+//! the puddles and the water round the island; glints of light rippling on the water.
 
 use bevy::prelude::*;
 
 use crate::art::textures;
 use crate::camera::View;
+use crate::city::City;
 use crate::game::{GameSet, dt};
 use crate::projection::{from_screen, z};
 use crate::util::rng::Rng;
@@ -56,7 +57,7 @@ struct Ripple {
 #[derive(Resource)]
 struct RippleFrames(Vec<Handle<Image>>);
 
-/// A short streak of light on a ripple of the Cut, fading in and out.
+/// A short streak of light on a ripple of the water, fading in and out.
 #[derive(Component)]
 struct Glint {
     age: f32,
@@ -78,9 +79,11 @@ fn glint_water(
     mut commands: Commands,
     time: Res<Time>,
     view: Res<View>,
+    city: Res<City>,
     mut rng: ResMut<CosmeticRng>,
     mut glints: Query<(Entity, &mut Glint, &mut Sprite)>,
 ) {
+    let plan = city.plan();
     let dt = dt(&time);
     let mut alive = 0;
     for (entity, mut glint, mut sprite) in &mut glints {
@@ -101,7 +104,7 @@ fn glint_water(
             break;
         }
         let at = (view.center + Vec2::new(rng.range_f32(-half.x, half.x), rng.range_f32(-half.y, half.y))).round();
-        if textures::wetness(from_screen(at)) < 1.0 || !crate::city::layout::shows_water(from_screen(at)) {
+        if textures::wetness(plan, from_screen(at)) < 1.0 || !plan.shows_water(from_screen(at)) {
             continue;
         }
         let color = if rng.chance(0.18) { [1.0, 0.74, 0.42] } else { [0.55, 0.68, 0.95] };
@@ -138,6 +141,7 @@ fn rain(
     mut commands: Commands,
     time: Res<Time>,
     view: Res<View>,
+    city: Res<City>,
     frames: Res<RippleFrames>,
     mut rng: ResMut<CosmeticRng>,
     mut drops: Query<(&mut Drop, &mut Transform), Without<Splash>>,
@@ -152,9 +156,9 @@ fn rain(
             // The drop hit the street here.
             let at = (view.center + drop.offset).round();
             let ground = from_screen(at);
-            let on_water = crate::city::layout::shows_water(ground);
+            let on_water = city.plan().shows_water(ground);
             // Open water would be one mass of rings: ring a third of it, fainter.
-            if textures::wetness(ground) >= 1.0 && (!on_water || rng.0.chance(0.35)) {
+            if textures::wetness(city.plan(), ground) >= 1.0 && (!on_water || rng.0.chance(0.35)) {
                 commands.spawn((
                     Sprite { image: frames.0[0].clone(), color: Color::srgba(1.0, 1.0, 1.0, if on_water { 0.55 } else { 1.0 }), ..default() },
                     Transform::from_xyz(at.x, at.y, z::DECAL + 0.5),
@@ -232,8 +236,11 @@ mod tests {
         let mut time = Time::<()>::default();
         time.advance_by(std::time::Duration::from_millis(16));
         world.insert_resource(time);
-        // Looking at the Cut: glints and rain on the water.
-        let over_water = crate::projection::to_screen(Vec2::new(700.0, crate::city::layout::QUAY_EDGE - 100.0));
+        // Looking out over the water off a north quay: glints and rain on it.
+        let city = crate::city::test_city();
+        let edge = city.plan().quay_edges(crate::city::layout::Dir::North)[0];
+        world.insert_resource(city);
+        let over_water = crate::projection::to_screen(edge + Vec2::new(0.0, 100.0));
         world.insert_resource(View { center: over_water, size: Vec2::new(320.0, 200.0) });
         world.insert_resource(RippleFrames(vec![Handle::default(); RIPPLE_RADII.len()]));
         for _ in 0..40 {

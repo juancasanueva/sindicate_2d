@@ -1,6 +1,12 @@
-//! The city plan: a grid of roads with blocks of buildings between them,
-//! split into districts, with landmarks, and the harbour water (the Cut)
-//! along its south edge. Pure data, generated from a seed.
+//! The city's building blocks: the road grid's measures, districts and their
+//! building rules, landmarks, lamps, props, signals, parking and the pieces
+//! that fill a block (shared with the island, `island.rs`, which the game
+//! runs on). Also today's 9×9 city (`CityLayout::generate`, the grid `GRID`
+//! with the harbour water, the Cut, along its south edge): no longer what the
+//! game plays, kept for its tests and as the pinned reference the island's
+//! pieces were taken from. The free functions that know only that grid
+//! (`on_road`, `is_water`, `on_quay`, `district_at`, ...) are its own; the
+//! game asks the island's plan instead. Pure data, generated from a seed.
 
 use bevy::math::{IVec2, Rect, Vec2};
 
@@ -14,7 +20,7 @@ pub const LANE: f32 = 8.0;
 pub const SIDEWALK: f32 = 10.0;
 /// Curb-side parking offset from the road center line, clear of the lanes.
 pub const PARKED: f32 = ROAD_HALF - 7.0;
-/// Blocks per side; roads run on lines `0..=GRID`.
+/// Blocks per side of today's 9×9 city; roads run on lines `0..=GRID`.
 pub const GRID: i32 = 9;
 
 pub fn city_size() -> f32 {
@@ -82,6 +88,9 @@ pub enum District {
     LanternMile,
     /// The docks on the Cut: warehouses, container yards, cranes on the quay.
     Cutwater,
+    /// The islet: the old quarantine station, now walled gardens and quiet
+    /// stone villas under palms (only on the island).
+    Saltgarden,
 }
 
 /// What a district builds.
@@ -103,7 +112,9 @@ pub struct DistrictRules {
 }
 
 impl District {
-    pub const ALL: [District; 4] = [District::Glasshill, District::KettleRow, District::LanternMile, District::Cutwater];
+    pub const ALL: [District; 5] = [District::Glasshill, District::KettleRow, District::LanternMile, District::Cutwater, District::Saltgarden];
+    /// The four of today's 9×9 city.
+    pub const CITY: [District; 4] = [District::Glasshill, District::KettleRow, District::LanternMile, District::Cutwater];
 
     pub fn rules(self) -> &'static DistrictRules {
         const GLASSHILL: DistrictRules = DistrictRules {
@@ -150,11 +161,24 @@ impl District {
             yards: 0.4,
             split: [2, 2, 0],
         };
+        // Low, leafy, dark and quiet.
+        const SALTGARDEN: DistrictRules = DistrictRules {
+            name: "SALTGARDEN",
+            tagline: "walled gardens on the old quarantine isle",
+            floors: (2, 3),
+            tall_floors: (3, 4),
+            tall_share: 0.1,
+            neon: 0.05,
+            parking: 0.05,
+            yards: 0.0,
+            split: [1, 2, 2],
+        };
         match self {
             District::Glasshill => &GLASSHILL,
             District::KettleRow => &KETTLE_ROW,
             District::LanternMile => &LANTERN_MILE,
             District::Cutwater => &CUTWATER,
+            District::Saltgarden => &SALTGARDEN,
         }
     }
 
@@ -177,7 +201,7 @@ const DISTRICT_MAP: [&str; GRID as usize] = [
     "DDDDDDDDD",
 ];
 
-/// The district a block belongs to; blocks off the grid take the nearest one's.
+/// The district a block of today's 9×9 city belongs to; blocks off the grid take the nearest one's.
 pub fn district_of_block(block: IVec2) -> District {
     let b = block.clamp(IVec2::ZERO, IVec2::splat(GRID - 1));
     match DISTRICT_MAP[(GRID - 1 - b.y) as usize].as_bytes()[b.x as usize] {
@@ -210,9 +234,10 @@ pub struct DistrictWatch {
 }
 
 impl DistrictWatch {
-    /// The district just entered at `p`, once per change.
-    pub fn update(&mut self, p: Vec2) -> Option<District> {
-        let here = district_entered(p)?;
+    /// The district just entered, once per change, given the district entered
+    /// where someone stands now (`None` on a road).
+    pub fn update(&mut self, here: Option<District>) -> Option<District> {
+        let here = here?;
         (self.current != Some(here)).then(|| {
             self.current = Some(here);
             here
@@ -270,19 +295,26 @@ pub fn lane_point(dir: Dir, road: i32, along: f32) -> Vec2 {
     }
 }
 
+/// True for a road line of today's 9×9 city.
 pub fn on_grid(line: i32) -> bool {
     (0..=GRID).contains(&line)
 }
 
-/// Nearest road line to a world coordinate.
+/// Nearest grid line to a world coordinate (whether a road runs on it is the
+/// plan's to say).
 pub fn nearest_line(coord: f32) -> i32 {
-    (coord / BLOCK).round().clamp(0.0, GRID as f32) as i32
+    (coord / BLOCK).round() as i32
 }
 
-/// True if `p` is on a road surface. Roads end at the city's edge: the
-/// quay and the water past the southern road are not road.
+/// Nearest road line of today's 9×9 city.
+fn grid_line(coord: f32) -> i32 {
+    nearest_line(coord).clamp(0, GRID)
+}
+
+/// True if `p` is on a road surface of today's 9×9 city. Roads end at the
+/// city's edge: the quay and the water past the southern road are not road.
 pub fn on_road(p: Vec2) -> bool {
-    let near = |c: f32| (c - nearest_line(c) as f32 * BLOCK).abs() <= ROAD_HALF;
+    let near = |c: f32| (c - grid_line(c) as f32 * BLOCK).abs() <= ROAD_HALF;
     let span = -ROAD_HALF..=city_size() + ROAD_HALF;
     (near(p.x) && span.contains(&p.y)) || (near(p.y) && span.contains(&p.x))
 }
@@ -380,6 +412,8 @@ pub enum PropKind {
     Bollard,
     /// Stacked wooden crates on a docks sidewalk.
     Crates,
+    /// A stone garden urn with a clipped shrub, on a Saltgarden corner.
+    Urn,
 }
 
 impl PropKind {
@@ -387,7 +421,7 @@ impl PropKind {
     pub fn half_size(self) -> f32 {
         match self {
             PropKind::Palm => 2.0,
-            PropKind::Stall | PropKind::Crates => 2.5,
+            PropKind::Stall | PropKind::Crates | PropKind::Urn => 2.5,
             _ => 1.5,
         }
     }
@@ -746,6 +780,7 @@ pub fn street_prop(district: District) -> (PropKind, f32) {
         District::KettleRow => (PropKind::Palm, 0.25),
         District::LanternMile => (PropKind::Stall, 0.7),
         District::Cutwater => (PropKind::Crates, 0.35),
+        District::Saltgarden => (PropKind::Palm, 0.8),
     }
 }
 
@@ -756,6 +791,7 @@ pub fn corner_props(district: District) -> &'static [PropKind] {
         District::KettleRow => &[PropKind::Bin, PropKind::Hydrant, PropKind::Bin],
         District::LanternMile => &[PropKind::Bin, PropKind::NewsBox, PropKind::Hydrant],
         District::Cutwater => &[PropKind::Crates, PropKind::Bin, PropKind::Hydrant],
+        District::Saltgarden => &[PropKind::Urn, PropKind::Urn, PropKind::Bin],
     }
 }
 
@@ -950,7 +986,7 @@ mod tests {
         for bx in 0..GRID {
             for by in 0..GRID {
                 let d = district_of_block(IVec2::new(bx, by));
-                count[District::ALL.iter().position(|x| *x == d).unwrap()] += 1;
+                count[District::CITY.iter().position(|x| *x == d).unwrap()] += 1;
             }
         }
         assert_eq!(count.iter().sum::<i32>(), GRID * GRID);
@@ -961,6 +997,7 @@ mod tests {
         assert_eq!(district_of_block(IVec2::new(6, 1)), District::Cutwater, "Teo's radio station");
         assert_eq!(district_of_block(IVec2::new(4, 3)), District::LanternMile, "Vera's shop");
         let names: Vec<&str> = District::ALL.iter().map(|d| d.name()).collect();
+        assert!(District::ALL.starts_with(&District::CITY), "the island's own district comes last");
         assert!(names.iter().enumerate().all(|(i, n)| !names[i + 1..].contains(n)));
         // Off the grid (the quay, the water) counts as the nearest block.
         assert_eq!(district_at(Vec2::new(500.0, QUAY_EDGE - 30.0)), District::Cutwater);
@@ -1123,14 +1160,15 @@ mod tests {
     #[test]
     fn entering_a_district_is_noticed_once_and_never_on_a_road() {
         let mut watch = DistrictWatch::default();
+        let mut at = |p: Vec2| watch.update(district_entered(p));
         let kettle = Vec2::new(0.5 * BLOCK, 4.5 * BLOCK);
-        assert_eq!(watch.update(kettle), Some(District::KettleRow));
-        assert_eq!(watch.update(kettle + Vec2::X * 10.0), None, "still there");
+        assert_eq!(at(kettle), Some(District::KettleRow));
+        assert_eq!(at(kettle + Vec2::X * 10.0), None, "still there");
         // On the road between Kettle Row and Glasshill nothing changes.
-        assert_eq!(watch.update(Vec2::new(3.0 * BLOCK + 8.0, 4.5 * BLOCK)), None);
-        assert_eq!(watch.update(Vec2::new(3.5 * BLOCK, 4.5 * BLOCK)), Some(District::Glasshill));
-        assert_eq!(watch.update(Vec2::new(3.0 * BLOCK - 8.0, 4.5 * BLOCK)), None, "back on the road");
-        assert_eq!(watch.update(Vec2::new(450.0, QUAY_EDGE + 10.0)), Some(District::Cutwater), "the quay is the docks");
+        assert_eq!(at(Vec2::new(3.0 * BLOCK + 8.0, 4.5 * BLOCK)), None);
+        assert_eq!(at(Vec2::new(3.5 * BLOCK, 4.5 * BLOCK)), Some(District::Glasshill));
+        assert_eq!(at(Vec2::new(3.0 * BLOCK - 8.0, 4.5 * BLOCK)), None, "back on the road");
+        assert_eq!(at(Vec2::new(450.0, QUAY_EDGE + 10.0)), Some(District::Cutwater), "the quay is the docks");
     }
 
     #[test]

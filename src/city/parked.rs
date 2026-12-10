@@ -202,8 +202,6 @@ pub fn keep_parked_cars(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::city::CITY_SEED;
-    use crate::city::layout::CityLayout;
     use crate::player::Player;
     use crate::projection::from_screen;
 
@@ -257,7 +255,6 @@ mod tests {
 
     use std::sync::Arc;
 
-    use crate::city::City;
     use crate::missions::JobThing;
     use crate::stacking::render::DynamicStack;
     use crate::stacking::sheet::SliceSheet;
@@ -282,14 +279,14 @@ mod tests {
     /// A city with these parking spots and the player standing at the origin,
     /// the camera on them.
     fn lot(spots: &[Vec2]) -> App {
-        let mut layout = CityLayout::generate(CITY_SEED);
-        layout.parking = spots.iter().map(|&pos| ParkingSpot { pos, heading: 0.0 }).collect();
+        let mut city = crate::city::test_city();
+        city.0.parking = spots.iter().map(|&pos| ParkingSpot { pos, heading: 0.0 }).collect();
         let paint = sheet([200, 40, 40, 255]);
         let mut app = App::new();
         app.init_resource::<Assets<Image>>()
             .insert_resource(CarArt { civilian: vec![paint.clone(); 14], police: vec![paint; 2] })
             .insert_resource(BeamImage(Handle::default()))
-            .insert_resource(City(layout))
+            .insert_resource(city)
             .init_resource::<Parking>()
             .insert_resource(View { center: to_screen(Vec2::ZERO), size: VIEW })
             .insert_resource(WidestView(WIDEST))
@@ -479,7 +476,7 @@ mod tests {
 
     #[test]
     fn a_spot_always_gets_the_same_car() {
-        let city = CityLayout::generate(CITY_SEED);
+        let city = &crate::city::test_island().city;
         assert!(!city.parking.is_empty());
         let paints = spot_paints(city.parking.len(), 14);
         assert_eq!(paints, spot_paints(city.parking.len(), 14));

@@ -9,8 +9,8 @@ use crate::game::GameRng;
 use crate::hud::minimap::MapMarker;
 use crate::hud::{JobHud, Objective, Toast};
 use crate::jobs::Waypoint;
-use crate::city::FootWalls;
-use crate::city::layout::is_water;
+use crate::city::island::IslandPlan;
+use crate::city::{City, FootWalls};
 use crate::player::{Player, climb_out_spot};
 use crate::stacking::render::{WorldPos, static_sprite};
 use crate::vehicle::ai::{Route, seek};
@@ -120,25 +120,25 @@ type OnStreet = (With<Bag>, Without<Player>);
 /// Where the bag falls next to the courier's car at `car` facing `forward`:
 /// on the camera's side if that is open ground (so the car doesn't hide it),
 /// else beside or behind the car; never inside a wall or in the water. A car
-/// out in the Cut drops it where a swimmer climbs out onto the quay.
-pub fn bag_spot(car: Vec2, forward: Vec2, walls: &FootWalls) -> Vec2 {
+/// out in the water drops it where a swimmer climbs out onto the quay.
+pub fn bag_spot(plan: &IslandPlan, car: Vec2, forward: Vec2, walls: &FootWalls) -> Vec2 {
     let toward_camera = crate::projection::from_camera(Vec2::NEG_Y).normalize();
     let side = forward.perp();
     [toward_camera * 16.0, side * 15.0, -side * 15.0, -forward * 18.0, forward * 18.0, -toward_camera * 16.0]
         .into_iter()
         .map(|offset| car + offset)
-        .find(|p| walls.0.iter().all(|w| crate::vehicle::physics::circle_vs_rect(*p, 5.0, *w).is_none()))
-        .unwrap_or_else(|| if is_water(car) { climb_out_spot(car) } else { car })
+        .find(|p| crate::player::clear_of(&walls.0, *p, 5.0))
+        .unwrap_or_else(|| if plan.is_water(car) { climb_out_spot(plan, &walls.0, car) } else { car })
 }
 
 /// Waits with the engine running; once spooked, races along the road grid.
-pub fn drive_courier(mut rng: ResMut<GameRng>, mut cars: Query<(&mut Car, &mut Courier), Without<PlayerDriven>>) {
+pub fn drive_courier(city: Res<City>, mut rng: ResMut<GameRng>, mut cars: Query<(&mut Car, &mut Courier), Without<PlayerDriven>>) {
     for (mut car, mut courier) in &mut cars {
         if !courier.fleeing {
             car.input = CarInput { throttle: 0.0, steer: 0.0, handbrake: true };
             continue;
         }
-        courier.route.update(car.state.pos, &mut rng.0);
+        courier.route.update(city.plan(), car.state.pos, &mut rng.0);
         car.input = seek(&car.state, courier.route.target(), COURIER_CRUISE);
     }
 }
@@ -154,7 +154,7 @@ pub fn run(
     player: Single<&WorldPos, With<Player>>,
     mut couriers: Query<(Entity, &mut Car, &mut Courier, Has<Wrecked>)>,
     bags: Query<(Entity, &WorldPos), OnStreet>,
-    walls: Res<FootWalls>,
+    (walls, city): (Res<FootWalls>, Res<City>),
 ) {
     if mission.kind() != Some(StageKind::Chase) || mission.ended() {
         return;
@@ -163,7 +163,7 @@ pub fn run(
     let who = mission.contact().map_or("your contact", |c| c.title());
     let Some(Stage::Chase(chase)) = &mut mission.current else {
         // Parked on a lane a few blocks away, engine running.
-        let (pos, dir, road) = lane_spot(&mut rng.0, player.0, 260.0..420.0);
+        let (pos, dir, road) = lane_spot(city.plan(), &mut rng.0, player.0, 260.0..420.0);
         let car = spawn_car(&mut commands, &mut images, &art, &beam.0, CarKind::Civilian, 5, pos, dir.vec().to_angle());
         commands.entity(car).insert((
             Courier { route: Route::new(dir, road, pos), fleeing: false },
@@ -192,7 +192,7 @@ pub fn run(
             if let Some((entity, mut car, ..)) = courier {
                 car.input = CarInput { throttle: 0.0, steer: 0.0, handbrake: true };
                 commands.entity(entity).remove::<(Courier, MapMarker)>();
-                let at = bag_spot(car.state.pos, car.state.forward(), &walls);
+                let at = bag_spot(city.plan(), car.state.pos, car.state.forward(), &walls);
                 commands
                     .spawn((static_sprite(&stage_art.bag, at), Bag, JobThing, MapMarker { color: [255, 220, 90, 255], size: 2, rim: true }))
                     .with_child((Sprite::from_image(stage_art.glow.clone()), Transform::from_xyz(0.0, 0.0, crate::projection::z::UNDER_OBJECTS)));
@@ -230,6 +230,7 @@ mod tests {
         use bevy::ecs::system::RunSystemOnce;
         let mut world = World::new();
         world.insert_resource(GameRng(crate::util::rng::Rng::new(1)));
+        world.insert_resource(crate::city::test_city());
         let pos = Vec2::new(10.0, 0.0);
         let input = CarInput { throttle: 1.0, steer: -0.3, handbrake: false };
         let car = Car { state: CarState::new(pos, 0.0), spec: CarSpec::CIVILIAN, input, health: 100.0, kind: CarKind::Civilian };
@@ -274,36 +275,39 @@ mod tests {
 
     #[test]
     fn the_bag_falls_on_open_ground_by_the_car() {
-        let car = Vec2::new(100.0, 100.0);
-        let open = bag_spot(car, Vec2::X, &FootWalls(Vec::new()));
+        let plan = &crate::city::test_island().plan;
+        let car = crate::city::test_island().city.garage_drop;
+        let open = bag_spot(plan, car, Vec2::X, &FootWalls::new(Vec::new()));
         assert!((open.distance(car) - 16.0).abs() < 1e-3);
         assert!(crate::projection::to_screen_exact(open - car).y < 0.0, "below the car on screen");
         // A block right where the camera side would be: it goes elsewhere.
         let wall = Rect::from_center_half_size(open, Vec2::splat(8.0));
-        let moved = bag_spot(car, Vec2::X, &FootWalls(vec![wall]));
+        let moved = bag_spot(plan, car, Vec2::X, &FootWalls::new(vec![wall]));
         assert!(crate::vehicle::physics::circle_vs_rect(moved, 4.0, wall).is_none() && moved.distance(car) < 20.0);
     }
 
     #[test]
     fn the_bag_never_lands_in_the_water() {
-        use crate::city::CITY_SEED;
-        use crate::city::layout::{BLOCK, CityLayout, QUAY_EDGE, foot_walls, on_quay};
-        use crate::vehicle::physics::circle_vs_rect;
-        let foot = FootWalls(foot_walls(&CityLayout::generate(CITY_SEED)));
-        let clear = |p: Vec2| !is_water(p) && foot.0.iter().all(|w| circle_vs_rect(p, 4.0, *w).is_none());
-        // Disabled at the quay edge: by the car, on the quay.
-        for x in [300.0, 700.0] {
-            let car = Vec2::new(x, QUAY_EDGE - 2.0);
-            for forward in [Vec2::NEG_Y, Vec2::X, Vec2::Y] {
-                let bag = bag_spot(car, forward, &foot);
+        use crate::city::layout::Dir;
+        let island = crate::city::test_island();
+        let plan = &island.plan;
+        let foot = FootWalls::new(island.foot_walls());
+        let clear = |p: Vec2| !plan.is_water(p) && crate::player::clear_of(&foot.0, p, 4.0);
+        for toward in Dir::ALL {
+            let edge = plan.quay_edges(toward)[1];
+            let out = toward.vec();
+            // Disabled at the quay edge: by the car, on the quay.
+            let car = edge + out * 2.0;
+            for forward in [out, out.perp(), -out] {
+                let bag = bag_spot(plan, car, forward, &foot);
                 assert!(clear(bag), "car at {car} facing {forward}: bag at {bag}");
                 assert!(bag.distance(car) < 25.0, "by the car: {bag}");
             }
-        }
-        // Far out in the Cut: on the quay, where someone on foot can take it.
-        for car in [Vec2::new(500.0, QUAY_EDGE - 100.0), Vec2::new(4.5 * BLOCK, QUAY_EDGE - 200.0), Vec2::new(-20.0, QUAY_EDGE - 40.0)] {
-            let bag = bag_spot(car, Vec2::X, &foot);
-            assert!(clear(bag) && on_quay(bag), "car at {car}: bag at {bag}");
+            // Far out in the water: on the quay, where someone on foot can take it.
+            for car in [edge + out * 100.0, edge + out * 40.0 + out.perp() * 30.0] {
+                let bag = bag_spot(plan, car, out.perp(), &foot);
+                assert!(clear(bag) && plan.on_quay(bag), "car at {car}: bag at {bag}");
+            }
         }
     }
 

@@ -252,7 +252,7 @@ fn update_hud(
     (wallet, story): (Res<Wallet>, Res<Story>),
     heat: Res<Heat>,
     (objective, job): (Res<Objective>, Res<JobHud>),
-    (waypoint, radio): (Res<Waypoint>, Res<Radio>),
+    (waypoint, radio, city): (Res<Waypoint>, Res<Radio>, Res<crate::city::City>),
     mut toast: ResMut<Toast>,
     player: Single<(&WorldPos, &Health, &Arsenal, &Player)>,
     mut texts: Query<(&HudText, &mut Text, &mut TextColor)>,
@@ -264,7 +264,7 @@ fn update_hud(
     toast.ttl -= dt(&time);
     let (pos, health, arsenal, driver) = player.into_inner();
     let (weapon, ammo) = arsenal.current();
-    let gps = waypoint.0.map(|target| route_length(&gps_route(pos.0, target)) * METRES_PER_UNIT);
+    let gps = waypoint.0.map(|target| route_length(&gps_route(city.plan(), pos.0, target)) * METRES_PER_UNIT);
     **meter = if job.meter.is_some() { Visibility::Inherited } else { Visibility::Hidden };
     let blink = ((time.elapsed_secs() * 5.0) as u32).is_multiple_of(2);
     for (kind, mut text, mut color) in &mut texts {

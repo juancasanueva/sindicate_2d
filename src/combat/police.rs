@@ -4,7 +4,7 @@ use bevy::prelude::*;
 
 use super::{Downed, Health, Knocked, ray, spawn_tracer};
 use crate::audio::{Sfx, Sound};
-use crate::city::{FootWalls, Walls};
+use crate::city::{City, FootWalls, Walls};
 use crate::crime::Heat;
 use crate::game::{GameRng, dt};
 use crate::player::{Fleeing, Gait, PersonArt, Player};
@@ -117,7 +117,7 @@ type OfficerParts<'a> = (&'a mut Officer, &'a mut WorldPos, &'a mut Heading, &'a
 pub(super) fn officers_act(
     mut commands: Commands,
     time: Res<Time>,
-    (walls, foot): (Res<Walls>, Res<FootWalls>),
+    (walls, foot, city): (Res<Walls>, Res<FootWalls>, Res<City>),
     downed: Res<Downed>,
     mut rng: ResMut<GameRng>,
     mut officers: Query<OfficerParts, (Without<Knocked>, Without<Player>)>,
@@ -135,15 +135,15 @@ pub(super) fn officers_act(
         // Gang members keep coming until they can see who they are shooting at.
         let blind = rival && {
             let dir = to / distance.max(0.01);
-            ray::cast::<()>(pos.0 + dir * 4.0, dir, distance, &walls.0, &[]).0 < distance - 4.0
+            ray::cast::<()>(pos.0 + dir * 4.0, dir, distance, &walls.0.along(pos.0 + dir * 4.0, dir, distance), &[]).0 < distance - 4.0
         };
         if distance > STAND_OFF || (blind && distance > 12.0) {
             // Out of sight, they go round the blocks along the roads.
-            let goal = if blind { crate::vehicle::ai::foot_target(pos.0, target.0) } else { target.0 };
+            let goal = if blind { crate::vehicle::ai::foot_target(city.plan(), pos.0, target.0) } else { target.0 };
             let way = (goal - pos.0).normalize_or_zero();
             let mut next = pos.0 + way * WALK * dt;
             // On foot, the water's edge stops them too.
-            for wall in foot.0.iter() {
+            for wall in &foot.0.around(next, 6.0) {
                 if let Some((push, _)) = circle_vs_rect(next, 3.0, *wall) {
                     next += push;
                 }
@@ -161,7 +161,7 @@ pub(super) fn officers_act(
         officer.cooldown = rng.0.range_f32(1.2, 1.9);
         let dir = to / distance;
         let origin = pos.0 + dir * 4.0;
-        let (clear, _) = ray::cast::<()>(origin, dir, distance, &walls.0, &[]);
+        let (clear, _) = ray::cast::<()>(origin, dir, distance, &walls.0.along(origin, dir, distance), &[]);
         if clear < distance - 4.0 {
             continue; // No line of sight.
         }

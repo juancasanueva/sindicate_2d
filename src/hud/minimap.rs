@@ -5,7 +5,8 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 use crate::city::City;
-use crate::city::layout::{BLOCK, FAR_BANK, GRID, ROAD_HALF, SIDEWALK, nearest_line, on_quay, on_road, shows_water};
+use crate::city::island::IslandPlan;
+use crate::city::layout::{BLOCK, ROAD_HALF, SIDEWALK, block_of, nearest_line};
 use crate::jobs::Waypoint;
 use crate::player::Player;
 use crate::projection;
@@ -57,7 +58,7 @@ pub const BUILDING: Rgba = [30, 33, 50, 255];
 /// Open ground inside a block (parking, yards).
 pub const LOT: Rgba = [24, 26, 38, 255];
 
-/// The whole city drawn once, top-down and axis-aligned, with the Cut to the south.
+/// The whole island drawn once, top-down and axis-aligned, with the sea all round.
 pub struct BaseMap {
     /// World point of pixel (0, 0).
     origin: Vec2,
@@ -68,41 +69,49 @@ pub struct BaseMap {
 
 impl BaseMap {
     fn draw(city: &City) -> Self {
-        let span = GRID as f32 * BLOCK + 2.0 * MARGIN;
-        let origin = Vec2::new(-MARGIN, FAR_BANK - MARGIN / 2.0);
-        let w = (span / BASE_SCALE) as usize;
-        let h = ((GRID as f32 * BLOCK + MARGIN - origin.y) / BASE_SCALE) as usize;
-        let mut px = vec![[14, 15, 24, 255]; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                let p = origin + Vec2::new(x as f32, y as f32) * BASE_SCALE;
-                if shows_water(p) {
-                    px[y * w + x] = WATER;
-                    continue;
+        let plan = city.plan();
+        let size = plan.world_size();
+        let origin = Vec2::splat(-MARGIN);
+        let w = ((size.x + 2.0 * MARGIN) / BASE_SCALE) as usize;
+        let h = ((size.y + 2.0 * MARGIN) / BASE_SCALE) as usize;
+        // The ground from the plan, a row per task.
+        let rows = crate::util::par::par_map((0..h).collect(), |y| {
+            (0..w)
+                .map(|x| {
+                    let p = origin + Vec2::new(x as f32, y as f32) * BASE_SCALE;
+                    let curb = |c: f32| (c - nearest_line(c) as f32 * BLOCK).abs() <= ROAD_HALF + SIDEWALK;
+                    if plan.shows_water(p) {
+                        WATER
+                    } else if plan.on_road(p) {
+                        [58, 62, 80, 255]
+                    } else if !plan.is_land(block_of(p)) {
+                        QUAY
+                    } else if curb(p.x) || curb(p.y) {
+                        [40, 42, 56, 255]
+                    } else {
+                        LOT
+                    }
+                })
+                .collect::<Vec<Rgba>>()
+        });
+        let mut px: Vec<Rgba> = rows.into_iter().flatten().collect();
+        // Then the buildings and landmarks over it, rect by rect.
+        let mut fill = |r: Rect, color: Rgba| {
+            let x0 = ((r.min.x - origin.x) / BASE_SCALE).ceil().max(0.0) as usize;
+            let x1 = (((r.max.x - origin.x) / BASE_SCALE).floor() as usize).min(w - 1);
+            let y0 = ((r.min.y - origin.y) / BASE_SCALE).ceil().max(0.0) as usize;
+            let y1 = (((r.max.y - origin.y) / BASE_SCALE).floor() as usize).min(h - 1);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    px[y * w + x] = color;
                 }
-                let landmark = || city.0.landmarks.iter().any(|l| l.rect.contains(p));
-                if on_quay(p) {
-                    px[y * w + x] = if landmark() { LANDMARK } else { QUAY };
-                    continue;
-                }
-                let inside = (-ROAD_HALF..=GRID as f32 * BLOCK + ROAD_HALF).contains(&p.x)
-                    && (-ROAD_HALF..=GRID as f32 * BLOCK + ROAD_HALF).contains(&p.y);
-                if !inside {
-                    continue;
-                }
-                let curb = |c: f32| (c - nearest_line(c) as f32 * BLOCK).abs() <= ROAD_HALF + SIDEWALK;
-                px[y * w + x] = if on_road(p) {
-                    [58, 62, 80, 255]
-                } else if curb(p.x) || curb(p.y) {
-                    [40, 42, 56, 255]
-                } else if landmark() {
-                    LANDMARK
-                } else if city.0.buildings.iter().any(|b| b.rect.contains(p)) {
-                    BUILDING
-                } else {
-                    LOT
-                };
             }
+        };
+        for b in &city.0.buildings {
+            fill(b.rect, BUILDING);
+        }
+        for l in &city.0.landmarks {
+            fill(l.rect, LANDMARK);
         }
         Self { origin, w, h, px }
     }
@@ -156,17 +165,13 @@ pub fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, city: Re
     commands.insert_resource(Minimap { image: images.add(image), base });
 }
 
-/// A drive along the road grid from `from` to `to`: onto the nearest road,
-/// one turn across town, then off the road to the target. Axis-aligned legs.
-pub fn gps_route(from: Vec2, to: Vec2) -> Vec<Vec2> {
-    let line = |c: f32| nearest_line(c) as f32 * BLOCK;
-    // Leave along a north/south road, or along an east/west one; keep the shorter.
-    let via_vertical = vec![from, Vec2::new(line(from.x), from.y), Vec2::new(line(from.x), line(to.y)), Vec2::new(to.x, line(to.y)), to];
-    let via_horizontal =
-        vec![from, Vec2::new(from.x, line(from.y)), Vec2::new(line(to.x), line(from.y)), Vec2::new(line(to.x), to.y), to];
-    let mut best = if route_length(&via_vertical) <= route_length(&via_horizontal) { via_vertical } else { via_horizontal };
-    best.dedup_by(|a, b| a.distance(*b) < 0.5);
-    best
+/// A drive along the island's roads from `from` to `to`: onto the road, the
+/// shortest way over the crossings (bridges included, never over the water),
+/// then off the road to the target.
+pub fn gps_route(plan: &IslandPlan, from: Vec2, to: Vec2) -> Vec<Vec2> {
+    let mut route = plan.route(from, to);
+    route.dedup_by(|a, b| a.distance(*b) < 0.5);
+    route
 }
 
 pub fn route_length(route: &[Vec2]) -> f32 {
@@ -186,8 +191,10 @@ fn world_to_pixel(center: Vec2, world: Vec2) -> Vec2 {
     Vec2::new(c + cam.x, c - cam.y)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn redraw(
     time: Res<Time>,
+    city: Res<City>,
     minimap: Res<Minimap>,
     waypoint: Res<Waypoint>,
     mut images: ResMut<Assets<Image>>,
@@ -222,7 +229,7 @@ pub fn redraw(
     };
 
     if let Some(target) = waypoint.0 {
-        let route = gps_route(center, target);
+        let route = gps_route(city.plan(), center, target);
         for leg in route.windows(2) {
             let (a, b) = (world_to_pixel(center, leg[0]), world_to_pixel(center, leg[1]));
             let steps = a.distance(b).ceil().max(1.0) as usize;
@@ -274,62 +281,67 @@ pub fn redraw(
 mod tests {
     use super::*;
 
-    fn on_line(c: f32) -> bool {
-        (c / BLOCK - (c / BLOCK).round()).abs() < 1e-4
-    }
-
     #[test]
     fn route_runs_along_roads_from_start_to_target() {
-        let (from, to) = (Vec2::new(250.0, 300.0), Vec2::new(1200.0, 900.0));
-        let route = gps_route(from, to);
+        let city = crate::city::test_city();
+        let plan = city.plan();
+        let (from, to) = (city.0.garage_drop, city.contacts().teo);
+        let route = gps_route(plan, from, to);
         assert_eq!(route.first(), Some(&from));
         assert_eq!(route.last(), Some(&to));
-        for leg in route.windows(2) {
-            let d = leg[1] - leg[0];
-            assert!(d.x.abs() < 1e-3 || d.y.abs() < 1e-3, "diagonal leg {leg:?}");
-        }
-        // The middle leg drives along a road line.
+        // Between the first and last leg: crossing to crossing, each leg a road that exists.
         let middle = &route[1..route.len() - 1];
-        assert!(middle.windows(2).any(|l| (on_line(l[0].x) && on_line(l[1].x)) || (on_line(l[0].y) && on_line(l[1].y))));
+        assert!(middle.len() >= 2, "{route:?}");
+        for leg in middle.windows(2) {
+            let (a, b) = ((leg[0] / BLOCK).round().as_ivec2(), (leg[1] / BLOCK).round().as_ivec2());
+            let dir = crate::city::layout::Dir::ALL.into_iter().find(|d| d.vec().as_ivec2() == b - a).expect("a step to the next crossing");
+            assert!(plan.road(a, dir).is_some(), "no road {a} -> {b}");
+        }
         assert!(route_length(&route) >= from.distance(to));
     }
 
     #[test]
     fn a_target_on_the_same_road_is_a_short_route() {
-        let from = Vec2::new(2.0 * BLOCK, 300.0);
-        let to = Vec2::new(2.0 * BLOCK, 700.0);
-        assert!((route_length(&gps_route(from, to)) - 400.0).abs() < 1e-3);
+        let city = crate::city::test_city();
+        let from = city.0.garage_drop;
+        let to = from + Vec2::new(40.0, 0.0);
+        assert!((route_length(&gps_route(city.plan(), from, to)) - 40.0).abs() < 1e-3);
     }
 
     #[test]
-    fn the_base_map_shows_the_water_quay_and_landmarks() {
-        use crate::city::layout::{CityLayout, QUAY_EDGE};
-        let city = City(CityLayout::generate(crate::city::CITY_SEED));
+    fn the_base_map_shows_the_island_its_water_quays_and_landmarks() {
+        use crate::city::layout::Dir;
+        let city = crate::city::test_city();
         let map = BaseMap::draw(&city);
-        assert_eq!(map.sample(Vec2::new(700.0, QUAY_EDGE - 100.0)), WATER);
-        assert_eq!(map.sample(Vec2::new(700.0, FAR_BANK + 4.0)), WATER, "the whole width of the Cut");
-        assert_eq!(map.sample(Vec2::new(700.0, QUAY_EDGE + 4.0)), QUAY);
+        for toward in Dir::ALL {
+            let edge = city.plan().quay_edges(toward)[0];
+            assert_eq!(map.sample(edge + toward.vec() * 60.0), WATER, "{toward:?}");
+            assert_eq!(map.sample(edge - toward.vec() * 8.0), QUAY, "{toward:?}");
+        }
+        assert_eq!(map.sample(Vec2::new(-60.0, -60.0)), WATER, "the sea past the map's edge");
         for landmark in &city.0.landmarks {
             assert_eq!(map.sample(landmark.rect.center()), LANDMARK, "{:?}", landmark.kind);
         }
-        assert_ne!(map.sample(Vec2::new(2.0 * BLOCK, 2.5 * BLOCK)), WATER, "a road");
+        let building = &city.0.buildings[0];
+        assert_eq!(map.sample(building.rect.center()), BUILDING);
+        assert_ne!(map.sample(city.0.garage_drop), WATER, "a road");
     }
 
     #[test]
-    fn the_north_up_copy_puts_the_water_at_the_bottom() {
-        use crate::city::layout::{CityLayout, QUAY_EDGE};
-        let city = City(CityLayout::generate(crate::city::CITY_SEED));
+    fn the_north_up_copy_puts_the_north_shore_at_the_top() {
+        let city = crate::city::test_city();
         let map = BaseMap::draw(&city);
         let size = map.size();
         let rgba = map.north_up_rgba(|_, c| c);
         assert_eq!(rgba.len(), (size.x * size.y * 4) as usize);
         let pixel = |x: u32, y: u32| -> Rgba { rgba[((y * size.x + x) * 4) as usize..][..4].try_into().unwrap() };
-        // A point in the Cut: its row counted from the north edge.
-        let world = Vec2::new(700.0, QUAY_EDGE - 100.0);
+        // A point in the water off a north quay: its row counted from the north edge.
+        let north = city.plan().quay_edges(crate::city::layout::Dir::North).into_iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        let world = north + Vec2::new(0.0, 60.0);
         let bounds = map.bounds();
         let (x, y) = (((world.x - bounds.min.x) / BASE_SCALE) as u32, ((bounds.max.y - world.y) / BASE_SCALE) as u32);
         assert_eq!(pixel(x, y), WATER);
-        assert!(y > size.y / 2, "the Cut is in the south half");
+        assert!(y < size.y / 2, "the north shore is in the north half");
         assert_eq!(map.sample(world), WATER);
     }
 

@@ -22,10 +22,12 @@
 //!   Marta's chase and defend, Teo's getaway, Teo's speed bomb (blown on purpose, then retried),
 //!   and Vera's finale. `SINDICATE_MISSION=chase|defend|getaway|bomb|finale` plays only that one;
 //!   `SINDICATE_LINE_SECS` holds each dialogue line longer (default 0.35) for captures.
-//! - `SINDICATE_DEMO=harbour` gets into a car on the southern road and drives it off the quay into
-//!   the Cut (logged: the splash, the player thrown out, the swim to the quay, the car going under).
+//! - `SINDICATE_DEMO=harbour` gets into a car on a shore road and drives it off the quay into the
+//!   water (`SINDICATE_SHORE=north|east|south|west|islet`, default north; logged: the splash, the
+//!   player thrown out, the swim to the nearest quay, the car going under).
 //! - `SINDICATE_DEMO=tour` stands the player at each district and landmark in turn (logged);
-//!   `SINDICATE_SPOT=glasshill|kettle|lantern|docks|cranes|mast|hall|tower|cut` stays at one, for captures.
+//!   `SINDICATE_SPOT=start|glasshill|kettle|lantern|docks|cranes|mast|hall|tower|harbour|bridge|saltgarden|north|west`
+//!   stays at one, for captures.
 //! - `SINDICATE_DEMO=map` raises the heat (so police are out), then presses M to open the full-screen map (logged).
 //! - `SINDICATE_DEMO=cheats` types each cheat code in turn and logs what it did.
 //! - `SINDICATE_DEMO=stream` gets into a car and drives it at top speed round the whole city and
@@ -73,7 +75,7 @@ impl Plugin for DebugPlugin {
             app.add_systems(Update, zcheck.after(GameSet::Present));
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("sortall") {
-            app.add_systems(PostStartup, demo_sort_all).add_systems(Update, sweep_city.before(GameSet::Input));
+            app.add_systems(Update, (sweep_city.before(GameSet::Input), demo_sort_all.after(GameSet::Physics)));
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("stream") {
             app.add_systems(Update, demo_stream.before(GameSet::Input));
@@ -295,19 +297,46 @@ fn demo_cheats(
     *step += 1;
 }
 
-/// Where the harbour demo drives off the quay: between two bollards.
-const HARBOUR_X: f32 = 3.0 * crate::city::layout::BLOCK - 10.0;
+/// Where the harbour demo drives off a quay, and the way out over it: on the
+/// shore road of `SINDICATE_SHORE` (`north`, the default, `east`, `south`,
+/// `west`, or `islet` for the islet's east coast), between its lamps and
+/// bollards, facing the water.
+fn harbour_start(city: &crate::city::City) -> (Vec2, Vec2) {
+    use crate::city::island::SHORE;
+    use crate::city::layout::{BLOCK, Dir};
+    let plan = city.plan();
+    let shore = std::env::var("SINDICATE_SHORE").unwrap_or_else(|_| "north".into());
+    let (toward, islet) = match shore.as_str() {
+        "east" => (Dir::East, false),
+        "south" => (Dir::South, false),
+        "west" => (Dir::West, false),
+        "islet" => (Dir::East, true),
+        _ => (Dir::North, false),
+    };
+    let on_islet = |p: Vec2| plan.islet.world().inflate(SHORE + 4.0).contains(p);
+    let clear = |e: Vec2| city.0.landmarks.iter().all(|l| !l.rect.inflate(SHORE).contains(e));
+    let edges: Vec<Vec2> = plan.quay_edges(toward).into_iter().filter(|&e| on_islet(e) == islet && clear(e)).collect();
+    // The middle one of that coast.
+    let edge = edges[edges.len() / 2];
+    let out = toward.vec();
+    let along = if toward.is_vertical() { Vec2::X } else { Vec2::Y };
+    // At 0.42 of the shore road: clear of the lamps (0.3, 0.75) and bollards (0.1, 0.55).
+    let start = edge - out * SHORE - along * 0.08 * BLOCK;
+    debug_assert!(plan.on_road(start), "{start}");
+    (start, out)
+}
 
-/// Gets in a car, puts it on the southern road facing the Cut and floors it
+/// Gets in a car, puts it on a shore road facing the water and floors it
 /// off the quay; the water systems log the splash, the player being thrown
-/// out and the car going under, the player systems the climb out.
+/// out and the car going under, the player systems the swim to the nearest
+/// quay and the climb out.
 #[allow(clippy::too_many_arguments)]
 fn demo_harbour(
     time: Res<Time>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut step: Local<u32>,
     mut logged: Local<f32>,
-    mut heat: ResMut<crate::crime::Heat>,
+    (mut heat, city): (ResMut<crate::crime::Heat>, Res<crate::city::City>),
     mut dialogue: ResMut<crate::story::Dialogue>,
     player: Single<(&Player, &mut WorldPos, Has<crate::player::Swimming>)>,
     mut cars: Query<(&mut Car, Has<crate::vehicle::water::Sinking>), Without<Player>>,
@@ -331,8 +360,9 @@ fn demo_harbour(
         }
         (1, Some(entity)) => {
             if let Ok((mut car, _)) = cars.get_mut(entity) {
-                car.state = crate::vehicle::physics::CarState::new(Vec2::new(HARBOUR_X, 24.0), -std::f32::consts::FRAC_PI_2);
-                info!("harbour demo: on the southern road at {}, floored towards the Cut", car.state.pos);
+                let (start, out) = harbour_start(&city);
+                car.state = crate::vehicle::physics::CarState::new(start, out.to_angle());
+                info!("harbour demo: on the shore road at {}, floored towards the water ({out})", car.state.pos);
             }
             keys.press(KeyCode::KeyW);
             *step = 2;
@@ -343,7 +373,8 @@ fn demo_harbour(
             *step = 3;
         }
         (3, None) if !swimming => {
-            info!("harbour demo t={now:.2}: standing on the quay at {:.0}, in the water: {}", pos.0, crate::city::layout::is_water(pos.0));
+            let plan = city.plan();
+            info!("harbour demo t={now:.2}: standing on the quay at {:.0}, in the water: {}, on a quay: {}", pos.0, plan.is_water(pos.0), plan.on_quay(pos.0));
             *step = 4;
         }
         _ => {}
@@ -355,25 +386,48 @@ fn demo_harbour(
     }
 }
 
-/// Places to stand for a look at each district and landmark.
-fn tour_spots() -> Vec<(&'static str, Vec2)> {
-    use crate::city::layout::BLOCK;
+/// Places to stand for a look at the island: the start, each district, the
+/// landmarks, the harbour, a bridge, Saltgarden and the shores.
+fn tour_spots(city: &crate::city::City) -> Vec<(&'static str, Vec2)> {
+    use crate::city::island::SHORE;
+    use crate::city::layout::{BLOCK, District, Dir, LandmarkKind};
+    let plan = city.plan();
+    let middle = |d: District| {
+        let blocks: Vec<Vec2> = plan.land_blocks().filter(|&b| plan.quarter(b) == Some(d)).map(|b| b.as_vec2()).collect();
+        let mean = blocks.iter().sum::<Vec2>() / blocks.len() as f32;
+        // A road corner of the block nearest the district's middle.
+        blocks.iter().copied().min_by(|a, b| a.distance(mean).total_cmp(&b.distance(mean))).unwrap() * BLOCK
+    };
+    let landmark = |kind: LandmarkKind| {
+        let rects: Vec<Vec2> = city.0.landmarks.iter().filter(|l| l.kind == kind).map(|l| l.rect.center()).collect();
+        rects.iter().sum::<Vec2>() / rects.len() as f32
+    };
+    let edge = |toward: Dir, pick: fn(Vec2) -> f32| {
+        plan.quay_edges(toward).into_iter().filter(|e| !plan.islet.world().inflate(SHORE + 4.0).contains(*e)).max_by(|a, b| pick(*a).total_cmp(&pick(*b))).unwrap()
+    };
+    let bridge = plan.bridges[0].deck().center();
     vec![
-        ("glasshill", Vec2::new(5.0, 5.0) * BLOCK),
-        ("kettle", Vec2::new(2.0, 5.0) * BLOCK),
-        ("lantern", Vec2::new(8.0, 4.0) * BLOCK),
-        ("docks", Vec2::new(6.0, 1.0) * BLOCK),
-        ("cranes", Vec2::new(850.0, -30.0)),
-        ("mast", Vec2::new(1032.0, 374.0)),
-        ("hall", Vec2::new(1060.0, 520.0)),
-        ("tower", Vec2::new(326.0, 554.0)),
-        ("cut", Vec2::new(470.0, -40.0)),
+        ("start", city.0.player_start),
+        ("glasshill", middle(District::Glasshill)),
+        ("kettle", middle(District::KettleRow)),
+        ("lantern", middle(District::LanternMile)),
+        ("docks", middle(District::Cutwater)),
+        ("cranes", landmark(LandmarkKind::Crane) + Vec2::new(0.0, -60.0)),
+        ("mast", landmark(LandmarkKind::RadioMast) - Vec2::new(0.0, 60.0)),
+        ("hall", landmark(LandmarkKind::MarketHall) - Vec2::new(0.0, 60.0)),
+        ("tower", landmark(LandmarkKind::WaterTower) - Vec2::new(0.0, 40.0)),
+        ("harbour", plan.basin.world().center()),
+        ("bridge", bridge),
+        ("saltgarden", plan.islet.world().center()),
+        ("north", edge(Dir::North, |p| p.y) - Vec2::new(0.0, 20.0)),
+        ("west", edge(Dir::West, |p| -p.x) + Vec2::new(20.0, 0.0)),
     ]
 }
 
 /// Stands the player at each tour spot in turn, or at `SINDICATE_SPOT` only.
 fn demo_tour(
     time: Res<Time>,
+    city: Res<crate::city::City>,
     mut at: Local<Option<usize>>,
     mut dialogue: ResMut<crate::story::Dialogue>,
     mut heat: ResMut<crate::crime::Heat>,
@@ -387,7 +441,7 @@ fn demo_tour(
     if now < 0.3 {
         return;
     }
-    let spots = tour_spots();
+    let spots = tour_spots(&city);
     let only = std::env::var("SINDICATE_SPOT").ok();
     let index = match &only {
         Some(name) => spots.iter().position(|(n, _)| n == name).unwrap_or(0),
@@ -399,7 +453,7 @@ fn demo_tour(
     *at = Some(index);
     let (name, spot) = spots[index];
     player.into_inner().0 = spot;
-    info!("tour t={now:.1}: {name} at {spot:.0}, district {}", crate::city::layout::district_at(spot).name());
+    info!("tour t={now:.1}: {name} at {spot:.0}, district {}", city.plan().quarter_at(spot).name());
 }
 
 fn demo_wreck(
@@ -595,7 +649,7 @@ fn demo_missions(
     bags: Query<&WorldPos, (With<crate::missions::chase::Bag>, Without<Player>)>,
     rivals: Query<(Entity, &WorldPos), (With<crate::combat::police::Rival>, With<crate::combat::police::Officer>, Without<Player>)>,
     (mut shots, mut impacts): (MessageWriter<crate::combat::ShootAt>, MessageWriter<crate::vehicle::CarImpact>),
-    walls: Res<crate::city::Walls>,
+    (walls, city): (Res<crate::city::Walls>, Res<crate::city::City>),
     (mut commands, mut rng): (Commands, ResMut<crate::game::GameRng>),
 ) {
     use crate::missions::{Stage, bomb, chase, defend, getaway};
@@ -779,7 +833,7 @@ fn demo_missions(
                     .collect();
                 let seen = |from: Vec2, r: Vec2| {
                     let to = r - from;
-                    let (clear, car) = crate::combat::ray::cast(from, to.normalize_or_zero(), to.length(), &walls.0, &circles);
+                    let (clear, car) = crate::combat::ray::cast(from, to.normalize_or_zero(), to.length(), &walls.0.between(from, r), &circles);
                     clear >= to.length() - 2.0 && car.is_none()
                 };
                 let nearest = |from: Vec2, open: bool| {
@@ -807,7 +861,7 @@ fn demo_missions(
                     && throttle(&mut demo, 1.5)
                 {
                     // Behind a post or a car: step round for a clear shot, staying on the corner.
-                    let free = |p: Vec2| walls.0.iter().all(|w| crate::vehicle::physics::circle_vs_rect(p, 4.0, *w).is_none());
+                    let free = |p: Vec2| crate::player::clear_of(&walls.0, p, 4.0);
                     let step = (0..12)
                         .map(|i| hidden + Vec2::from_angle(i as f32 * 0.52) * 35.0)
                         .find(|p| free(*p) && p.distance(d.spot) < defend::AREA - 20.0 && seen(*p, hidden));
@@ -863,7 +917,7 @@ fn demo_missions(
                 heat.level = 0.0;
                 // Down the GPS route (planned once) at 150 (108 km/h), corner to corner.
                 if demo.route.last() != Some(&b.drop) {
-                    demo.route = crate::hud::minimap::gps_route(car.state.pos, b.drop);
+                    demo.route = crate::hud::minimap::gps_route(city.plan(), car.state.pos, b.drop);
                     info!("missions demo: driving the bomb along {:.0?}", demo.route);
                 }
                 while demo.route.len() > 1 && demo.route[0].distance(car.state.pos) < 6.0 {
@@ -933,15 +987,19 @@ struct EscapePlan {
 /// spot 140 down the nearest road, in sight of the player beside the car
 /// (12 south of it), facing away.
 fn escape_setup(
-    walls: &[Rect],
+    plan: &crate::city::island::IslandPlan,
+    walls: &crate::city::walls::WallIndex,
     drop: Vec2,
     parked: impl Iterator<Item = (Entity, Vec2, f32)>,
     taken: impl Fn(Vec2) -> bool,
 ) -> Option<(Entity, Vec2, Vec2, crate::city::layout::Dir)> {
-    use crate::city::layout::{BLOCK, Dir, GRID, lane_point, nearest_line, on_road};
+    use crate::city::island::RoadKind;
+    use crate::city::layout::{Dir, lane_point, nearest_line};
     let mut cars: Vec<(Entity, Vec2, f32)> = parked.filter(|(_, p, _)| (450.0..1100.0).contains(&p.distance(drop))).collect();
     cars.sort_by(|a, b| a.1.distance(drop).total_cmp(&b.1.distance(drop)));
-    let inside = |p: Vec2| (BLOCK..=(GRID - 1) as f32 * BLOCK).contains(&p.x) && (BLOCK..=(GRID - 1) as f32 * BLOCK).contains(&p.y);
+    // On a street, with streets all round (no shore road, no water near).
+    let inside = |p: Vec2| plan.road_at(p) == Some(RoadKind::Street) && plan.signalled(plan.nearest_node(p));
+    let on_road = |p: Vec2| plan.on_road(p);
     for (entity, pos, heading) in cars {
         let along_x = Vec2::from_angle(heading).x.abs() > 0.7;
         let dirs = if along_x { [Dir::East, Dir::West] } else { [Dir::North, Dir::South] };
@@ -950,7 +1008,7 @@ fn escape_setup(
             let along = if along_x { pos.x } else { pos.y } + 140.0 * (dir.vec().x + dir.vec().y);
             let spot = lane_point(dir, road, along);
             let beside = pos + Vec2::new(0.0, -12.0);
-            if on_road(spot) && inside(spot) && inside(pos) && !taken(spot) && crate::crime::sees(spot, beside, walls) {
+            if on_road(spot) && inside(spot) && plan.is_land(crate::city::layout::block_of(pos)) && !taken(spot) && crate::crime::sees(spot, beside, &walls.between(spot, beside)) {
                 return Some((entity, pos, spot, dir));
             }
         }
@@ -980,8 +1038,9 @@ fn demo_escape(
     cars: Query<(Entity, &Car, Has<crate::vehicle::TrafficDriver>, Has<crate::vehicle::PoliceDriver>), Without<Player>>,
     contacts: Query<(&crate::story::Contact, &WorldPos), Without<Player>>,
 ) {
-    use crate::city::layout::{BLOCK, Dir, GRID, nearest_line};
+    use crate::city::layout::{BLOCK, Dir, nearest_line};
     use crate::story::{Contact, Job};
+    let middle = city.plan().world_size() / 2.0;
     use crate::vehicle::ai::next_crossing;
     let now = time.elapsed_secs();
     let (player, mut pos) = player.into_inner();
@@ -1012,7 +1071,7 @@ fn demo_escape(
                 .filter(|(_, c, traffic, police)| !traffic && !police && c.kind == crate::vehicle::CarKind::Civilian && c.health >= 90.0)
                 .map(|(e, c, ..)| (e, c.state.pos, c.state.heading));
             let taken = |p: Vec2| cars.iter().any(|(_, c, ..)| c.state.pos.distance(p) < 24.0);
-            let Some((_, at, spot, dir)) = escape_setup(&walls.0, city.0.garage_drop, parked, taken) else {
+            let Some((_, at, spot, dir)) = escape_setup(city.plan(), &walls.0, city.0.garage_drop, parked, taken) else {
                 info!("escape demo: no parked car with a patrol spot in sight");
                 next(&mut plan, 99);
                 return;
@@ -1044,7 +1103,7 @@ fn demo_escape(
             // Away from the patrol along the road, then turn off it at each corner.
             let to = car.pos - patrol;
             let away = if to.x.abs() > to.y.abs() { Vec2::new(to.x.signum(), 0.0) } else { Vec2::new(0.0, to.y.signum()) };
-            let across = away.perp() * if (car.pos.dot(away.perp()) / BLOCK) > GRID as f32 / 2.0 { -1.0 } else { 1.0 };
+            let across = away.perp() * if car.pos.dot(away.perp()) > middle.dot(away.perp().abs()) { -1.0 } else { 1.0 };
             let dir = Dir::ALL.into_iter().find(|d| d.vec() == away).unwrap_or(Dir::East);
             let road = Vec2::new(nearest_line(car.pos.x) as f32, nearest_line(car.pos.y) as f32) * BLOCK;
             let corner = if dir.is_vertical() {
@@ -1067,13 +1126,18 @@ fn demo_escape(
                 return;
             }
             if car.pos.distance(plan.corner) < 30.0 {
-                // Round the corner: alternate the two directions, staying inside the city.
-                let inside = |p: Vec2| (BLOCK..=(GRID - 1) as f32 * BLOCK).contains(&p.x) && (BLOCK..=(GRID - 1) as f32 * BLOCK).contains(&p.y);
+                // Round the corner: alternate the two directions, on streets that exist.
+                let roads = city.plan();
+                let node = (plan.corner / BLOCK).round().as_ivec2();
+                let goes = |d: Vec2| Dir::ALL.iter().any(|&r| r.vec() == d && roads.road(node, r) == Some(crate::city::island::RoadKind::Street));
                 let i = plan.turns % 2;
                 let mut dir = plan.zig[i];
-                if !inside(plan.corner + dir * BLOCK) {
+                if !goes(dir) {
                     dir = -dir;
                     plan.zig[i] = dir;
+                }
+                if !goes(dir) {
+                    dir = plan.zig[1 - i];
                 }
                 plan.corner += dir * BLOCK;
                 plan.turns += 1;
@@ -1140,10 +1204,10 @@ fn demo_escape(
 }
 
 /// Drives the player's car to the escape demo's goal along the roads.
-fn escape_autopilot(drive: Res<EscapeDrive>, player: Single<&Player>, mut cars: Query<&mut Car>) {
+fn escape_autopilot(drive: Res<EscapeDrive>, city: Res<crate::city::City>, player: Single<&Player>, mut cars: Query<&mut Car>) {
     let (Some(goal), Some(entity)) = (drive.goal, player.driving) else { return };
     let Ok(mut car) = cars.get_mut(entity) else { return };
-    let target = crate::vehicle::ai::police_target(car.state.pos, goal);
+    let target = crate::vehicle::ai::police_target(city.plan(), car.state.pos, goal);
     car.input = crate::vehicle::ai::seek(&car.state, target, drive.cruise);
 }
 
@@ -1155,7 +1219,7 @@ fn demo_heli(
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut step: Local<u32>,
     mut logged: Local<f32>,
-    mut heat: ResMut<crate::crime::Heat>,
+    (mut heat, city): (ResMut<crate::crime::Heat>, Res<crate::city::City>),
     mut dialogue: ResMut<crate::story::Dialogue>,
     player: Single<(&Player, &mut WorldPos)>,
     mut cars: Query<&mut Car, Without<Player>>,
@@ -1163,6 +1227,25 @@ fn demo_heli(
     helis: Query<&crate::heli::Helicopter>,
 ) {
     use crate::city::layout::{BLOCK, Dir, lane_point};
+    // The start of the longest unbroken run of streets east across the island.
+    let long_run = || {
+        let plan = city.plan();
+        let mut best = (0, 0, 0);
+        for y in 0..=plan.size.y {
+            let mut run = 0;
+            for x in 0..=plan.size.x {
+                if plan.road(bevy::math::IVec2::new(x, y), Dir::East) == Some(crate::city::island::RoadKind::Street) {
+                    run += 1;
+                    if run > best.0 {
+                        best = (run, x + 1 - run, y);
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        lane_point(Dir::East, best.2, (best.1 as f32 + 0.6) * BLOCK)
+    };
     let now = time.elapsed_secs();
     let (player, mut pos) = player.into_inner();
     keys.release(KeyCode::KeyE);
@@ -1181,11 +1264,12 @@ fn demo_heli(
             }
         }
         (1, Some(entity)) => {
-            // A long straight run east along road 3.
+            // A long straight run east along a street.
+            let start = long_run();
             if let Ok(mut car) = cars.get_mut(entity) {
-                car.state = crate::vehicle::physics::CarState::new(lane_point(Dir::East, 3, 1.6 * BLOCK), 0.0);
+                car.state = crate::vehicle::physics::CarState::new(start, 0.0);
             }
-            info!("heli demo: driving east from {}", lane_point(Dir::East, 3, 1.6 * BLOCK));
+            info!("heli demo: driving east from {start}");
             *step = 2;
         }
         (2, Some(entity)) => {
@@ -1240,7 +1324,7 @@ fn demo_boom(
     time: Res<Time>,
     mut plan: Local<BoomPlan>,
     mut images: ResMut<Assets<Image>>,
-    (art, walls): (Res<crate::player::PersonArt>, Res<crate::city::Walls>),
+    (art, walls, city): (Res<crate::player::PersonArt>, Res<crate::city::Walls>, Res<crate::city::City>),
     buildings: Query<&crate::city::Building>,
     mut dialogue: ResMut<crate::story::Dialogue>,
     mut shots: MessageWriter<crate::combat::ShootAt>,
@@ -1279,7 +1363,7 @@ fn demo_boom(
                 let body = crate::projection::to_screen(p) + Vec2::Y * 14.0;
                 buildings.iter().all(|b| crate::city::in_front_of(b.rect, p) || !b.screen_rect.contains(body))
             };
-            let open = |p: Vec2| seen(p) && walls.0.iter().all(|w| crate::vehicle::physics::circle_vs_rect(p, 12.0, *w).is_none());
+            let open = |p: Vec2| seen(p) && !city.plan().is_water(p) && crate::player::clear_of(&walls.0, p, 12.0);
             let Some(car) = cars
                 .iter()
                 .map(|c| c.state.pos)
@@ -1289,7 +1373,7 @@ fn demo_boom(
                     // Off the road, where traffic won't run them over first.
                     let crowd = (0..24)
                         .map(|i| from + Vec2::from_angle(0.8 + i as f32 * 0.2) * if i % 2 == 0 { 70.0 } else { 90.0 })
-                        .find(|&p| open(p) && !crate::city::layout::on_road(p) && cars.iter().all(|o| o.state.pos.distance(p) > 24.0))?;
+                        .find(|&p| open(p) && !city.plan().on_road(p) && cars.iter().all(|o| o.state.pos.distance(p) > 24.0))?;
                     Some((c, crowd))
                 })
                 .min_by(|a, b| a.0.distance(pos.0).total_cmp(&b.0.distance(pos.0)))
@@ -1400,9 +1484,9 @@ fn demo_sort(
     city: Res<crate::city::City>,
     player: Single<&mut WorldPos, With<Player>>,
 ) {
-    // The tallest building near the middle of the city (from the layout: its
+    // The tallest building near the middle of the island (from the layout: its
     // sprite is only drawn once the camera gets there).
-    let middle = Vec2::splat(800.0);
+    let middle = city.plan().world_size() / 2.0;
     let Some(building) = city
         .0
         .buildings
@@ -1446,18 +1530,20 @@ fn demo_sort(
 
 
 /// Path of the sortall sweep, back and forth across the whole width of the
-/// city: along every other east/west road from the north edge (road `GRID`)
-/// down, then along the quay road on the south edge (road 0), whatever the
-/// size of the grid.
-fn sweep_path() -> Vec<Vec2> {
-    use crate::city::layout::{BLOCK, GRID};
-    let mut lines: Vec<i32> = (0..=GRID).rev().step_by(2).collect();
-    if lines.last() != Some(&0) {
-        lines.push(0);
+/// island's land: along every other east/west grid line from the north edge
+/// of the land down to its south edge, whatever the size of the map.
+fn sweep_path(plan: &crate::city::island::IslandPlan) -> Vec<Vec2> {
+    use crate::city::layout::BLOCK;
+    let land: Vec<IVec2> = plan.land_blocks().collect();
+    let low = land.iter().copied().reduce(IVec2::min).unwrap();
+    let high = land.iter().copied().reduce(IVec2::max).unwrap() + 1;
+    let mut lines: Vec<i32> = (low.y..=high.y).rev().step_by(2).collect();
+    if lines.last() != Some(&low.y) {
+        lines.push(low.y);
     }
     let mut path = Vec::new();
     for (k, line) in lines.into_iter().enumerate() {
-        let (a, b) = if k % 2 == 0 { (0, GRID) } else { (GRID, 0) };
+        let (a, b) = if k % 2 == 0 { (low.x, high.x) } else { (high.x, low.x) };
         path.push(Vec2::new(a as f32, line as f32) * BLOCK);
         path.push(Vec2::new(b as f32, line as f32) * BLOCK);
     }
@@ -1479,7 +1565,7 @@ fn along_path(path: &[Vec2], mut distance: f32) -> Option<(Vec2, Vec2)> {
 }
 
 /// How fast the sortall sweep goes, in units a second, starting a second in:
-/// about 30 s across today's 9 x 9 grid; a bigger city takes longer.
+/// about 30 s across today's 9 x 9 grid, about three minutes over the island.
 const SWEEP_SPEED: f32 = 370.0;
 
 /// Walks the player across the whole city for the sortall check, so every
@@ -1489,7 +1575,7 @@ fn sweep_city(
     mut done: Local<bool>,
     mut dialogue: ResMut<crate::story::Dialogue>,
     mut heat: ResMut<crate::crime::Heat>,
-    streamer: Res<crate::city::stream::Streamer>,
+    (streamer, city): (Res<crate::city::stream::Streamer>, Res<crate::city::City>),
     player: Single<&mut WorldPos, With<Player>>,
 ) {
     heat.level = 0.0;
@@ -1500,7 +1586,7 @@ fn sweep_city(
     if *done || now < 1.0 {
         return;
     }
-    let path = sweep_path();
+    let path = sweep_path(city.plan());
     match along_path(&path, (now - 1.0) * SWEEP_SPEED) {
         Some((at, _)) => player.into_inner().0 = at,
         None => {
@@ -1536,10 +1622,11 @@ struct StreamDrive {
     total: f32,
 }
 
-/// Gets in a car and drives it at top speed round the whole city and back:
-/// from the garage's road west to the edge, north, east along the top, down
-/// the east side, west along the quay and back to the start, the corners
-/// taken from the city's size. Logs streaming and frame times.
+/// Gets in a car and drives it at top speed round the whole island and back,
+/// on its roads: from the garage's road to the road crossings nearest the
+/// island's west, north-west, north, north-east and east edges, over a
+/// bridge to Saltgarden and back, then south-east, south, south-west and home,
+/// the shortest way between each. Logs streaming and frame times.
 #[allow(clippy::too_many_arguments)]
 fn demo_stream(
     time: Res<Time>,
@@ -1554,7 +1641,8 @@ fn demo_stream(
     player: Single<(&Player, &mut WorldPos)>,
     mut cars: Query<&mut Car, Without<Player>>,
 ) {
-    use crate::city::layout::{BLOCK, city_size, nearest_line};
+    use crate::city::island::IslandPlan;
+    use crate::city::layout::{BLOCK, nearest_line};
     let now = time.elapsed_secs();
     let (player, mut pos) = player.into_inner();
     keys.release(KeyCode::KeyE);
@@ -1580,10 +1668,31 @@ fn demo_stream(
         }
         (1, Some(_)) => {
             // On the road in front of the garage, then round the city's edge roads.
+            let plan = city.plan();
             let start = Vec2::new(city.0.garage_drop.x, nearest_line(city.0.garage_drop.y) as f32 * BLOCK);
-            let edge = city_size();
-            let west = Vec2::new(0.0, start.y);
-            drive.path = vec![start, west, Vec2::new(0.0, edge), Vec2::splat(edge), Vec2::new(edge, 0.0), Vec2::ZERO, west, start];
+            let land: Vec<IVec2> = plan.land_blocks().filter(|b| !plan.islet.contains(*b)).collect();
+            let (low, high) = (land.iter().copied().reduce(IVec2::min).unwrap().as_vec2(), (land.iter().copied().reduce(IVec2::max).unwrap() + 1).as_vec2());
+            let at = |t: Vec2| IslandPlan::node_pos(plan.nearest_node((low + (high - low) * t) * BLOCK));
+            let islet = IslandPlan::node_pos(plan.nearest_node(plan.islet.world().center()));
+            let stops = [
+                start,
+                at(Vec2::new(0.0, 0.5)),
+                at(Vec2::new(0.1, 0.9)),
+                at(Vec2::new(0.5, 1.0)),
+                at(Vec2::new(0.9, 0.9)),
+                at(Vec2::new(1.0, 0.5)),
+                islet,
+                at(Vec2::new(1.0, 0.5)),
+                at(Vec2::new(0.9, 0.1)),
+                at(Vec2::new(0.5, 0.0)),
+                at(Vec2::new(0.1, 0.1)),
+                start,
+            ];
+            drive.path = vec![start];
+            for leg in stops.windows(2) {
+                drive.path.extend(plan.route(leg[0], leg[1]).into_iter().skip(1));
+            }
+            drive.path.dedup_by(|a, b| a.distance(*b) < 0.5);
             drive.started = now;
             drive.logged = now;
             let length: f32 = drive.path.windows(2).map(|l| l[0].distance(l[1])).sum();
@@ -1693,17 +1802,42 @@ fn zcheck(
     }
 }
 
+/// One block's crowd of the sortall check.
+#[derive(Component)]
+struct SortCrowd(IVec2);
+
 /// A person every 3 units along every sidewalk, for `zcheck`; with
-/// `SINDICATE_SORT_RUN` they all run off in different directions.
-fn demo_sort_all(mut commands: Commands, mut images: ResMut<Assets<Image>>, art: Res<crate::player::PersonArt>) {
-    use crate::city::layout::GRID;
-    for bx in 0..GRID {
-        for by in 0..GRID {
-            let rect = crate::street::ring(IVec2::new(bx, by));
+/// `SINDICATE_SORT_RUN` they all run off in different directions. The island
+/// is too big to crowd all at once: each land block gets its crowd once,
+/// as the sweep comes within reach of it, and loses it once well past.
+fn demo_sort_all(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    art: Res<crate::player::PersonArt>,
+    city: Res<crate::city::City>,
+    mut done: Local<std::collections::HashSet<IVec2>>,
+    player: Single<&WorldPos, With<Player>>,
+    crowds: Query<(Entity, &SortCrowd)>,
+) {
+    const REACH: i32 = 4;
+    let here = crate::city::layout::block_of(player.0);
+    for (entity, crowd) in &crowds {
+        if (crowd.0 - here).abs().max_element() > REACH + 2 {
+            commands.entity(entity).despawn();
+        }
+    }
+    let plan = city.plan();
+    for by in here.y - REACH..=here.y + REACH {
+        for bx in here.x - REACH..=here.x + REACH {
+            let block = IVec2::new(bx, by);
+            if !plan.is_land(block) || !done.insert(block) {
+                continue;
+            }
+            let rect = crate::street::ring(block);
             let steps = (2.0 * (rect.width() + rect.height()) / 3.0) as usize;
             for i in 0..steps {
                 let (pos, _) = crate::street::ring_point(rect, i as f32 * 3.0);
-                let person = commands.spawn(crate::stacking::render::dynamic_stack(&mut images, art.people[0].clone(), pos, 0.0)).id();
+                let person = commands.spawn((crate::stacking::render::dynamic_stack(&mut images, art.people[0].clone(), pos, 0.0), SortCrowd(block))).id();
                 if std::env::var("SINDICATE_SORT_RUN").is_ok() {
                     let vel = Vec2::from_angle(i as f32 * 2.399) * 60.0;
                     commands.entity(person).insert((crate::player::Gait::default(), crate::player::Fleeing { vel, ttl: 60.0 }));

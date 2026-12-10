@@ -1,17 +1,22 @@
-//! The city: its layout (pure data, global), and what is drawn of it:
-//! buildings and landmarks, street lamps, the harbour and the ground, streamed
-//! in chunks around the camera (`stream.rs`); parked cars kept around the
-//! player (`parked.rs`); the district banner shown on entering a district.
+//! The city: the island it stands on (pure data, global: `island.rs` and the
+//! pieces in `layout.rs`), its walls with a spatial index (`walls.rs`), and
+//! what is drawn of it: buildings and landmarks, street lamps, the harbours
+//! and the ground, streamed in chunks around the camera (`stream.rs`); parked
+//! cars kept around the player (`parked.rs`); the district banner shown on
+//! entering a district.
 
 pub mod island;
 pub mod layout;
 pub mod parked;
 pub mod stream;
+pub mod walls;
 
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
 
+use self::island::{ContactSpots, ISLAND_SEED, IslandLayout, IslandPlan};
 use self::layout::{BuildingKind, BuildingSpot, CityLayout, District, DistrictWatch, Landmark};
+use self::walls::WallIndex;
 use crate::art::models;
 use crate::art::textures;
 use crate::game::GameSet;
@@ -22,19 +27,63 @@ use crate::stacking::render::{Depth, DynamicStack, SPACING, WorldPos, place_on_s
 use crate::stacking::sheet::SliceSheet;
 use crate::util::rng::Rng;
 
+/// The seed of today's 9×9 city (`CityLayout::generate`), kept for its tests.
 pub const CITY_SEED: u64 = 1999;
 
-#[derive(Resource)]
-pub struct City(pub CityLayout);
+/// The island the game runs on: what is placed on it (`.0`, drawn and
+/// collided with), its plan (`.1`: land, roads, water, quays, districts) and
+/// where the contacts stand (`.2`).
+#[derive(Resource, Clone)]
+pub struct City(pub CityLayout, pub IslandPlan, pub ContactSpots);
 
-/// Everything cars and people bump into.
+impl City {
+    pub fn new(island: IslandLayout) -> Self {
+        Self(island.city, island.plan, island.contacts)
+    }
+
+    /// The island's plan.
+    pub fn plan(&self) -> &IslandPlan {
+        &self.1
+    }
+
+    pub fn contacts(&self) -> &ContactSpots {
+        &self.2
+    }
+}
+
+/// The one island, generated once, for tests.
+#[cfg(test)]
+pub fn test_island() -> &'static IslandLayout {
+    static ISLAND: std::sync::OnceLock<IslandLayout> = std::sync::OnceLock::new();
+    ISLAND.get_or_init(|| IslandLayout::generate(ISLAND_SEED))
+}
+
+/// The game's city, for tests.
+#[cfg(test)]
+pub fn test_city() -> City {
+    City::new(test_island().clone())
+}
+
+/// Everything cars and people bump into, indexed by place.
 #[derive(Resource)]
-pub struct Walls(pub Vec<Rect>);
+pub struct Walls(pub WallIndex);
+
+impl Walls {
+    pub fn new(rects: Vec<Rect>) -> Self {
+        Self(WallIndex::new(rects))
+    }
+}
 
 /// What people on foot bump into: the walls, and the water's edge (only a
-/// swimmer is ever in the Cut).
+/// swimmer is ever in the water), indexed by place.
 #[derive(Resource)]
-pub struct FootWalls(pub Vec<Rect>);
+pub struct FootWalls(pub WallIndex);
+
+impl FootWalls {
+    pub fn new(rects: Vec<Rect>) -> Self {
+        Self(WallIndex::new(rects))
+    }
+}
 
 /// A building sprite and the screen area it covers, used to fade it when it
 /// hides the player.
@@ -73,10 +122,20 @@ pub struct CityPlugin;
 
 impl Plugin for CityPlugin {
     fn build(&self, app: &mut App) {
-        let layout = CityLayout::generate(CITY_SEED);
-        app.insert_resource(Walls(layout.walls()))
-            .insert_resource(FootWalls(layout::foot_walls(&layout)))
-            .insert_resource(City(layout))
+        let start = std::time::Instant::now();
+        let island = IslandLayout::generate(ISLAND_SEED);
+        let (walls, foot) = (Walls::new(island.walls()), FootWalls::new(island.foot_walls()));
+        info!(
+            "city: island {}x{} blocks, {} walls ({} for people on foot), ready in {:.0} ms",
+            island.plan.size.x,
+            island.plan.size.y,
+            walls.0.len(),
+            foot.0.len(),
+            start.elapsed().as_secs_f32() * 1000.0
+        );
+        app.insert_resource(walls)
+            .insert_resource(foot)
+            .insert_resource(City::new(island))
             .init_resource::<DistrictBanner>()
             .init_resource::<parked::Parking>()
             .add_systems(Startup, (stream::setup_streaming, spawn_district_banner))
@@ -232,12 +291,13 @@ fn spawn_district_banner(mut commands: Commands) {
 /// for a few seconds.
 fn announce_district(
     time: Res<Time>,
+    city: Res<City>,
     mut banner: ResMut<DistrictBanner>,
     player: Single<&WorldPos, With<Player>>,
     panel: Single<(&mut Visibility, &mut BackgroundColor, &mut BorderColor), With<BannerPanel>>,
     mut texts: Query<(&BannerText, &mut Text, &mut TextColor)>,
 ) {
-    if let Some(district) = banner.watch.update(player.0) {
+    if let Some(district) = banner.watch.update(city.plan().district_entered(player.0)) {
         banner.shown = 0.0;
         let rules = district.rules();
         info!("district: entered {} at {:.0}", rules.name, player.0);
@@ -269,9 +329,9 @@ fn announce_district(
     }
 }
 
-/// A stack standing at `pos`, mirrored in the wet street around it.
-pub fn mirrored(sheet: &SliceSheet, heading: f32, pos: Vec2) -> StackImage {
-    textures::wet_reflection(&rasterize_reflection(sheet, stack_params(heading)), projection::to_screen(pos), textures::wetness)
+/// A stack standing at `pos`, mirrored in the wet street (or the water) around it.
+pub fn mirrored(plan: &IslandPlan, sheet: &SliceSheet, heading: f32, pos: Vec2) -> StackImage {
+    textures::wet_reflection(&rasterize_reflection(sheet, stack_params(heading)), projection::to_screen(pos), |p| textures::wetness(plan, p))
 }
 
 pub fn reflection(images: &mut Assets<Image>, mirror: &StackImage, pos: Vec2) -> impl Bundle + use<> {

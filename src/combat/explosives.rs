@@ -281,7 +281,8 @@ pub(super) fn fly_rockets(
             let at = projection::to_screen(pos.0) + Vec2::new(rng.0.range_f32(-1.0, 1.0), ROCKET_LIFT + rng.0.range_f32(-1.0, 1.0));
             blasts.puff(&mut commands, at, rng.0.range_f32(0.55, 0.8), Vec2::new(rng.0.range_f32(-4.0, 4.0), 6.0));
         }
-        let Some((at, hit)) = rocket.flight.step(dt, &walls.0, &targets) else {
+        let near = walls.0.along(rocket.flight.pos, rocket.flight.dir, ROCKET_SPEED * dt + 2.0);
+        let Some((at, hit)) = rocket.flight.step(dt, &near, &targets) else {
             pos.0 = rocket.flight.pos;
             if let Ok(mut marker) = markers.get_mut(rocket.marker) {
                 marker.0 = pos.0;
@@ -332,7 +333,8 @@ pub(super) fn fly_grenades(
     let dt = dt(&time);
     for (entity, mut grenade, mut pos, mut lift, children) in &mut grenades {
         let was_airborne = grenade.lob.airborne();
-        let gone_off = grenade.lob.step(dt, &walls.0);
+        let near = walls.0.around(grenade.lob.pos, grenade.lob.vel.length() * dt + 6.0);
+        let gone_off = grenade.lob.step(dt, &near);
         pos.0 = grenade.lob.pos;
         lift.0 = (grenade.lob.height * PPU).round();
         if let Ok(mut marker) = markers.get_mut(grenade.marker) {

@@ -308,16 +308,16 @@ fn quays_line_every_coast_and_are_open_to_the_water() {
 #[test]
 fn quarters_cover_the_land_by_geography() {
     let plan = &island().plan;
-    let glass = Quarter::City(District::Glasshill);
-    let (kettle, lantern, docks) = (Quarter::City(District::KettleRow), Quarter::City(District::LanternMile), Quarter::City(District::Cutwater));
+    let glass = District::Glasshill;
+    let (kettle, lantern, docks) = (District::KettleRow, District::LanternMile, District::Cutwater);
     let land: Vec<IVec2> = plan.land_blocks().collect();
-    let of = |q: Quarter| land.iter().copied().filter(move |&b| plan.quarter(b) == Some(q));
-    for q in Quarter::ALL {
+    let of = |q: District| land.iter().copied().filter(move |&b| plan.quarter(b) == Some(q));
+    for q in District::ALL {
         assert!(of(q).count() >= 16, "{} has {} blocks", q.name(), of(q).count());
     }
-    assert_eq!(Quarter::ALL.iter().map(|&q| of(q).count()).sum::<usize>(), land.len(), "every land block has one quarter");
+    assert_eq!(District::ALL.iter().map(|&q| of(q).count()).sum::<usize>(), land.len(), "every land block has one quarter");
     // Saltgarden is the islet, all of it.
-    assert!(of(Quarter::Saltgarden).all(|b| plan.islet.contains(b)) && plan.islet.iter().all(|b| plan.quarter(b) == Some(Quarter::Saltgarden)));
+    assert!(of(District::Saltgarden).all(|b| plan.islet.contains(b)) && plan.islet.iter().all(|b| plan.quarter(b) == Some(District::Saltgarden)));
     // The docks ring the harbour (a block cut off behind them joins them), and every block on it is docks.
     let harbour: Vec<IVec2> = plan.basin.iter().chain(plan.entrance.iter()).collect();
     let near = |b: IVec2, n: i32| harbour.iter().any(|&h| (h - b).abs().max_element() <= n);
@@ -326,14 +326,14 @@ fn quarters_cover_the_land_by_geography() {
     // Glasshill is inland, at the heart of the island.
     let mainland: Vec<IVec2> = land.iter().copied().filter(|&b| !plan.islet.contains(b)).collect();
     let centre = mainland.iter().map(|b| b.as_vec2() + 0.5).sum::<Vec2>() / mainland.len() as f32;
-    let mean = |q: Quarter| of(q).map(|b| (b.as_vec2() + 0.5).distance(centre)).sum::<f32>() / of(q).count() as f32;
+    let mean = |q: District| of(q).map(|b| (b.as_vec2() + 0.5).distance(centre)).sum::<f32>() / of(q).count() as f32;
     assert!(of(glass).all(|b| N4.iter().all(|&d| plan.is_land(b + d) && plan.is_land(b + d * 2))), "Glasshill on the coast");
     assert!(mean(glass) < mean(kettle) && mean(glass) < mean(lantern) && mean(glass) < mean(docks));
     // Kettle Row to the west, Lantern Mile to the east.
-    let mean_x = |q: Quarter| of(q).map(|b| b.x as f32).sum::<f32>() / of(q).count() as f32;
+    let mean_x = |q: District| of(q).map(|b| b.x as f32).sum::<f32>() / of(q).count() as f32;
     assert!(mean_x(kettle) < centre.x && mean_x(lantern) > centre.x);
     // Each district is one piece.
-    for q in Quarter::ALL {
+    for q in District::ALL {
         let blocks: Vec<IVec2> = of(q).collect();
         let mut seen = vec![blocks[0]];
         let mut i = 0;
@@ -360,7 +360,7 @@ fn buildings_follow_their_quarters_and_stay_in_their_lots() {
     for b in &island.city.buildings {
         let block = crate::city::layout::block_of(b.rect.center());
         let q = plan.quarter(block).expect("a building off the land");
-        assert_eq!(b.district, q.art());
+        assert_eq!(b.district, q);
         for p in samples(b.rect, 4) {
             assert!(!plan.on_road(p) && !plan.is_water(p) && plan.is_land(crate::city::layout::block_of(p)), "{:?} leaves its lot", b.rect);
         }
@@ -369,12 +369,12 @@ fn buildings_follow_their_quarters_and_stay_in_their_lots() {
         match b.kind {
             BuildingKind::Block if block == island.sites.garage => assert_eq!(floors, 8),
             BuildingKind::Block => assert!(floors >= rules.floors.0 && floors <= rules.tall_floors.1, "{floors} floors in {}", rules.name),
-            BuildingKind::Containers => assert_eq!(q, Quarter::City(District::Cutwater)),
+            BuildingKind::Containers => assert_eq!(q, District::Cutwater),
         }
     }
-    let floors = |q: Quarter| island.city.buildings.iter().filter(move |b| plan.quarter_at(b.rect.center()) == q && b.kind == BuildingKind::Block).map(|b| b.floors);
-    assert!(floors(Quarter::Saltgarden).max().unwrap() <= 4, "Saltgarden stays low");
-    assert!(floors(Quarter::City(District::Glasshill)).min().unwrap() >= 8);
+    let floors = |q: District| island.city.buildings.iter().filter(move |b| plan.quarter_at(b.rect.center()) == q && b.kind == BuildingKind::Block).map(|b| b.floors);
+    assert!(floors(District::Saltgarden).max().unwrap() <= 4, "Saltgarden stays low");
+    assert!(floors(District::Glasshill).min().unwrap() >= 8);
 }
 
 #[test]
@@ -390,7 +390,7 @@ fn landmarks_stand_by_the_rules_clear_of_everything() {
         (LandmarkKind::WaterTower, District::KettleRow, sites.water_tower),
     ] {
         let l = kinds(kind).next().unwrap_or_else(|| panic!("no {kind:?}"));
-        assert_eq!(quarter(l), Quarter::City(district), "{kind:?}");
+        assert_eq!(quarter(l), district, "{kind:?}");
         assert_eq!(crate::city::layout::block_of(l.rect.center()), block);
         assert!(samples(l.rect, 6).all(|p| plan.is_land(crate::city::layout::block_of(p)) && !plan.on_road(p)));
     }
@@ -401,7 +401,7 @@ fn landmarks_stand_by_the_rules_clear_of_everything() {
         }
         let jib = crane.art_rect();
         assert!(plan.is_water(Vec2::new(jib.center().x, jib.min.y + 1.0)) && plan.basin.world().contains(jib.min));
-        assert_eq!(quarter(crane), Quarter::City(District::Cutwater));
+        assert_eq!(quarter(crane), District::Cutwater);
     }
     for (i, l) in city.landmarks.iter().enumerate() {
         assert!(samples(l.rect, 6).all(solid), "{:?} not solid", l.kind);
@@ -426,7 +426,7 @@ fn contacts_garage_and_start_stand_in_their_districts_clear_of_walls_and_water()
         assert!(!plan.on_road(p) && !plan.is_water(p) && plan.is_land(crate::city::layout::block_of(p)), "{p} not on a sidewalk");
         assert!(walls().iter().all(|w| circle_vs_rect(p, 3.0, *w).is_none()), "{p} inside a wall");
         assert!(city.landmarks.iter().all(|l| !l.art_rect().inflate(3.0).contains(p)), "{p} under a landmark");
-        assert_eq!(plan.quarter_at(p), Quarter::City(d), "{p}");
+        assert_eq!(plan.quarter_at(p), d, "{p}");
         for q in &spots[i + 1..] {
             assert!(p.distance(*q) > 400.0, "{p} and {q} too close");
         }
@@ -440,7 +440,7 @@ fn contacts_garage_and_start_stand_in_their_districts_clear_of_walls_and_water()
     for p in [city.garage_drop, city.player_start] {
         assert!(walls().iter().all(|w| !w.contains(p)) && !plan.is_water(p), "{p} is walled in");
     }
-    assert_eq!(plan.quarter(island.sites.garage), Some(Quarter::City(District::LanternMile)));
+    assert_eq!(plan.quarter(island.sites.garage), Some(District::LanternMile));
     assert!(city.garage_rect.min.y > island.sites.garage.y as f32 * BLOCK, "the garage door opens on its south road");
 }
 
@@ -466,7 +466,7 @@ fn weapon_caches_are_spread_over_clear_sidewalks() {
     }
     assert!(city.caches.iter().any(|c| plan.islet.world().contains(c.pos)));
     assert!(city.caches[0].pos.distance(city.player_start) < 2.5 * BLOCK, "one near the start");
-    for q in Quarter::ALL {
+    for q in District::ALL {
         assert!(city.caches.iter().any(|c| plan.quarter_at(c.pos) == q), "no cache in {}", q.name());
     }
 }
@@ -482,8 +482,8 @@ fn lamps_props_and_parking_stand_on_sidewalks_and_quays() {
     for p in &city.props {
         match p.kind {
             PropKind::Bollard => assert!(plan.on_quay(p.pos), "bollard off the quay at {}", p.pos),
-            PropKind::Stall => assert_eq!(plan.quarter_at(p.pos), Quarter::City(District::LanternMile)),
-            PropKind::Crates => assert_eq!(plan.quarter_at(p.pos), Quarter::City(District::Cutwater)),
+            PropKind::Stall => assert_eq!(plan.quarter_at(p.pos), District::LanternMile),
+            PropKind::Crates => assert_eq!(plan.quarter_at(p.pos), District::Cutwater),
             _ => assert!(plan.is_land(crate::city::layout::block_of(p.pos))),
         }
     }
@@ -535,11 +535,57 @@ fn on_road_follows_the_segments() {
 }
 
 #[test]
-fn todays_city_layout_is_still_the_one_the_game_runs() {
-    // The island lives beside it; today's layout keeps no barriers.
+fn todays_9x9_city_still_generates_beside_the_island() {
+    // Kept for its own tests; it has no barriers and is not what the game runs.
     let city = CityLayout::generate(crate::city::CITY_SEED);
     assert!(city.barriers.is_empty());
     assert_eq!(city.walls().len(), CityLayout::generate(crate::city::CITY_SEED).walls().len());
+    assert_ne!(city.walls().len(), island().walls().len());
+}
+
+#[test]
+fn the_game_runs_on_the_island() {
+    use crate::city::{City, CityPlugin, FootWalls, Walls};
+    let mut app = bevy::app::App::new();
+    app.add_plugins(CityPlugin);
+    let world = app.world();
+    let city = world.resource::<City>();
+    assert_eq!(city.plan(), &island().plan);
+    assert_eq!(city.0.player_start, island().city.player_start);
+    assert_eq!(city.contacts(), &island().contacts);
+    assert_eq!(world.resource::<Walls>().0.all(), &island().walls()[..]);
+    assert_eq!(world.resource::<FootWalls>().0.all(), &island().foot_walls()[..]);
+    assert!(island().walls().len() > 5000, "{} walls", island().walls().len());
+}
+
+#[test]
+fn saltgarden_is_its_own_district_with_its_own_banner_and_props() {
+    use crate::city::layout::DistrictWatch;
+    let island = island();
+    let plan = &island.plan;
+    let middle = plan.islet.world().center();
+    let lot = (crate::city::layout::block_of(middle).as_vec2() + 0.5) * BLOCK;
+    assert_eq!(plan.district_entered(lot), Some(District::Saltgarden));
+    let mut watch = DistrictWatch::default();
+    let entered = watch.update(plan.district_entered(lot)).expect("noticed");
+    assert_eq!((entered.rules().name, entered.rules().tagline), ("SALTGARDEN", "walled gardens on the old quarantine isle"));
+    // On the bridge (a road) nothing is announced.
+    assert_eq!(plan.district_entered(plan.bridges[0].deck().center()), None);
+    // Its buildings are villas drawn as Saltgarden, its corners have urns, its sidewalks palms.
+    let on_islet = |p: Vec2| plan.islet.contains(crate::city::layout::block_of(p));
+    assert!(island.city.buildings.iter().filter(|b| on_islet(b.rect.center())).all(|b| b.district == District::Saltgarden));
+    assert!(island.city.props.iter().any(|p| p.kind == PropKind::Urn && on_islet(p.pos)));
+    assert!(island.city.props.iter().filter(|p| p.kind == PropKind::Urn).all(|p| on_islet(p.pos)));
+}
+
+#[test]
+fn quay_lamps_face_the_water_every_way_round() {
+    let island = island();
+    let plan = &island.plan;
+    for dir in Dir::ALL {
+        let n = island.city.lamps.iter().filter(|l| plan.on_quay(l.pos) && l.facing == dir).count();
+        assert!(n >= 8, "{n} quay lamps facing {dir:?}");
+    }
 }
 
 #[test]

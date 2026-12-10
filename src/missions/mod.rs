@@ -16,7 +16,8 @@ use std::ops::Range;
 
 use bevy::prelude::*;
 
-use crate::city::layout::{BLOCK, Dir, GRID, ROAD_HALF, SIDEWALK, lane_point};
+use crate::city::island::IslandPlan;
+use crate::city::layout::{BLOCK, Dir, ROAD_HALF, SIDEWALK};
 use crate::combat::police::{Officer, Rival};
 use crate::combat::{Downed, Knocked};
 use crate::crime::Busted;
@@ -244,35 +245,44 @@ pub fn spawn_ground_marker(commands: &mut Commands, image: &Handle<Image>, at: V
         .id()
 }
 
-/// A point on the sidewalk in front of a block (its south side, where the
-/// camera sees it), `range` away from `from`.
-pub fn sidewalk_spot(rng: &mut Rng, from: Vec2, range: Range<f32>) -> Vec2 {
-    let mut best = Vec2::ZERO;
+/// A point on the sidewalk in front of a land block (its south side, where
+/// the camera sees it), `range` away from `from`; in a bounded number of
+/// tries, else the nearest miss (or the sidewalk of the land block nearest `from`).
+pub fn sidewalk_spot(plan: &IslandPlan, rng: &mut Rng, from: Vec2, range: Range<f32>) -> Vec2 {
+    let reach = (range.end / BLOCK).ceil() as i32 + 1;
+    let here = (from / BLOCK).floor().as_ivec2();
+    let spot = |b: IVec2, rng: &mut Rng| Vec2::new((b.x as f32 + 0.5) * BLOCK + rng.range_f32(-40.0, 40.0), b.y as f32 * BLOCK + ROAD_HALF + SIDEWALK / 2.0);
+    let mut best: Option<(f32, Vec2)> = None;
     for _ in 0..400 {
-        let (bx, by) = (rng.range_i32(0, GRID - 1), rng.range_i32(0, GRID - 1));
-        let p = Vec2::new((bx as f32 + 0.5) * BLOCK + rng.range_f32(-40.0, 40.0), by as f32 * BLOCK + ROAD_HALF + SIDEWALK / 2.0);
-        best = p;
-        if range.contains(&p.distance(from)) {
-            break;
+        let b = here + IVec2::new(rng.range_i32(-reach, reach), rng.range_i32(-reach, reach));
+        if !plan.is_land(b) {
+            continue;
+        }
+        let p = spot(b, rng);
+        let d = p.distance(from);
+        let miss = (range.start - d).max(d - range.end).max(0.0);
+        if miss == 0.0 {
+            return p;
+        }
+        if best.is_none_or(|(m, _)| miss < m) {
+            best = Some((miss, p));
         }
     }
-    best
+    best.map_or_else(
+        || {
+            let nearest = plan.land_blocks().min_by(|a, b| (a.as_vec2() + 0.5).distance(from / BLOCK).total_cmp(&(b.as_vec2() + 0.5).distance(from / BLOCK))).expect("the island has land");
+            spot(nearest, rng)
+        },
+        |(_, p)| p,
+    )
 }
 
-/// A point mid-block on a lane, `range` away from `from`, and the way it runs.
-pub fn lane_spot(rng: &mut Rng, from: Vec2, range: Range<f32>) -> (Vec2, Dir, i32) {
-    let mut best = (Vec2::ZERO, Dir::East, 1);
-    for _ in 0..400 {
-        let dir = *rng.pick(&Dir::ALL);
-        let road = rng.range_i32(1, GRID - 1);
-        let along = rng.range_i32(0, GRID - 1) as f32 * BLOCK + rng.range_f32(ROAD_HALF + 30.0, BLOCK - ROAD_HALF - 30.0);
-        let pos = lane_point(dir, road, along);
-        best = (pos, dir, road);
-        if range.contains(&pos.distance(from)) {
-            break;
-        }
-    }
-    best
+/// A point mid-block on a lane of a street or shore road, `range` away from
+/// `from` (the nearest miss after a bounded number of tries), the way it runs
+/// and its road line.
+pub fn lane_spot(plan: &IslandPlan, rng: &mut Rng, from: Vec2, range: Range<f32>) -> (Vec2, Dir, i32) {
+    let spot = plan.lane_spot(rng, from, range, &Dir::ALL);
+    (spot.pos, spot.dir, spot.road)
 }
 
 type Leftover = (Entity, &'static WorldPos, Option<&'static mut Car>, Has<PlayerDriven>, (Has<Wrecked>, Has<Burning>, Has<Knocked>, Has<Officer>));
@@ -447,15 +457,31 @@ mod tests {
     }
 
     #[test]
-    fn spots_are_in_range_on_sidewalks_and_lanes() {
+    fn spots_are_in_range_on_island_sidewalks_and_lanes() {
+        let island = crate::city::test_island();
+        let plan = &island.plan;
         let mut rng = Rng::new(4);
-        let from = Vec2::splat(800.0);
-        for _ in 0..50 {
-            let p = sidewalk_spot(&mut rng, from, 300.0..600.0);
-            assert!((300.0..600.0).contains(&p.distance(from)));
-            assert!(!crate::city::layout::on_road(p), "{p} is on the road");
-            let (lane, ..) = lane_spot(&mut rng, from, 250.0..400.0);
-            assert!((250.0..400.0).contains(&lane.distance(from)) && crate::city::layout::on_road(lane));
+        let shore = plan.quay_edges(Dir::West)[0];
+        for from in [island.city.garage_drop, island.contacts.teo, shore, plan.islet.world().center()] {
+            for _ in 0..50 {
+                let p = sidewalk_spot(plan, &mut rng, from, 300.0..600.0);
+                assert!((300.0..600.0).contains(&p.distance(from)), "{from}: {p}");
+                assert!(!plan.on_road(p) && plan.is_land(crate::city::layout::block_of(p)), "{p} is not on a sidewalk");
+                let (lane, dir, road) = lane_spot(plan, &mut rng, from, 250.0..400.0);
+                assert!((250.0..400.0).contains(&lane.distance(from)) && plan.on_road(lane) && !plan.is_water(lane), "{from}: {lane}");
+                assert!(crate::vehicle::ai::Route::new(dir, road, lane).on_plan(plan));
+            }
         }
+    }
+
+    #[test]
+    fn spots_out_of_reach_still_come_back_after_bounded_tries() {
+        // Nothing lies 5000..5001 away in reach of a corner of the sea: the nearest miss, at once.
+        let plan = &crate::city::test_island().plan;
+        let mut rng = Rng::new(1);
+        let p = sidewalk_spot(plan, &mut rng, Vec2::ZERO, 50_000.0..50_001.0);
+        assert!(plan.is_land(crate::city::layout::block_of(p)) && !plan.on_road(p));
+        let (lane, ..) = lane_spot(plan, &mut rng, Vec2::ZERO, 50_000.0..50_001.0);
+        assert!(plan.on_road(lane));
     }
 }

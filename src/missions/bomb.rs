@@ -124,7 +124,7 @@ pub fn run(
     mut commands: Commands,
     time: Res<Time>,
     mut images: ResMut<Assets<Image>>,
-    (car_art, beam, art): (Res<CarArt>, Res<BeamImage>, Res<StageArt>),
+    (car_art, beam, art, city): (Res<CarArt>, Res<BeamImage>, Res<StageArt>, Res<crate::city::City>),
     mut rng: ResMut<GameRng>,
     mut mission: ResMut<Mission>,
     (mut objective, mut waypoint, mut hud, mut toast): (ResMut<Objective>, ResMut<Waypoint>, ResMut<JobHud>, ResMut<Toast>),
@@ -139,16 +139,15 @@ pub fn run(
     let home = mission.home();
     let who = mission.contact().map_or("your contact", |c| c.title());
     let Some(Stage::Bomb(bomb)) = &mut mission.current else {
-        let (pos, dir, _) = lane_spot(&mut rng.0, at.0, 160.0..300.0);
+        let plan = city.plan();
+        let (pos, dir, _) = lane_spot(plan, &mut rng.0, at.0, 160.0..300.0);
         let car = spawn_car(&mut commands, &mut images, &car_art, &beam.0, CarKind::Civilian, 0, pos, dir.vec().to_angle());
         commands
             .entity(car)
             .insert((BombCar, JobThing, MapMarker { color: [255, 60, 60, 255], size: 2, rim: true }, Name::new("rigged car")))
             .with_child((Sprite::from_image(art.red.clone()), Transform::from_xyz(0.0, 10.0, 0.2), BombLight));
-        let drop = (0..40)
-            .map(|_| lane_spot(&mut rng.0, pos, MIN_TRIP..MIN_TRIP + 600.0).0)
-            .find(|d| d.distance(pos) >= MIN_TRIP)
-            .unwrap_or(Vec2::splat(crate::city::layout::city_size()) - pos);
+        // The nearest miss if no lane that far lies in reach: never a wait.
+        let drop = lane_spot(plan, &mut rng.0, pos, MIN_TRIP..MIN_TRIP + 600.0).0;
         spawn_ground_marker(&mut commands, &art.ring, drop);
         info!("bomb: rigged car at {pos:.0}, drop at {drop:.0} ({:.0} away)", drop.distance(pos));
         mission.current = Some(Stage::Bomb(Bomb::new(drop, home)));

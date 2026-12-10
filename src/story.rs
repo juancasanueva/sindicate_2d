@@ -7,7 +7,7 @@
 
 use bevy::prelude::*;
 
-use crate::city::layout::{BLOCK, Dir, GRID, ROAD_HALF, lane_point};
+use crate::city::layout::Dir;
 use crate::game::{GameRng, GameSet};
 use crate::jobs::{Wallet, Waypoint};
 use crate::player::Player;
@@ -511,8 +511,7 @@ fn advance_dialogue(keys: Res<ButtonInput<KeyCode>>, mut dialogue: ResMut<Dialog
 fn torch_job(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
-    art: Res<CarArt>,
-    beam: Res<BeamImage>,
+    (art, beam, city): (Res<CarArt>, Res<BeamImage>, Res<crate::city::City>),
     mut rng: ResMut<GameRng>,
     (mut story, mut wallet, mut dialogue, mut waypoint): (ResMut<Story>, ResMut<Wallet>, ResMut<Dialogue>, ResMut<Waypoint>),
     player: Single<&WorldPos, With<Player>>,
@@ -532,16 +531,9 @@ fn torch_job(
         Some((_, car, false)) => waypoint.0 = Some(car.state.pos),
         None => {
             let rng = &mut rng.0;
-            let pos = loop {
-                let dir = *rng.pick(&[Dir::East, Dir::North]);
-                let road = rng.range_i32(1, GRID - 1);
-                let along = rng.range_i32(0, GRID - 1) as f32 * BLOCK + rng.range_f32(ROAD_HALF + 30.0, BLOCK - ROAD_HALF - 30.0);
-                // The curb lane, so traffic can pass.
-                let pos = lane_point(dir, road, along);
-                if (450.0..900.0).contains(&pos.distance(player.0)) {
-                    break pos;
-                }
-            };
+            // The curb lane of a street or shore road, so traffic can pass:
+            // bounded tries, the nearest miss if none lands 450..900 away.
+            let pos = city.plan().lane_spot(rng, player.0, 450.0..900.0, &[Dir::East, Dir::North]).pos;
             let heading = Dir::East.vec().to_angle();
             let car = spawn_civilian(&mut commands, &mut images, &art, &beam, rng, pos, heading);
             commands.entity(car).insert(TorchTarget);

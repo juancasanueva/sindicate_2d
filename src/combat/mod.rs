@@ -309,7 +309,7 @@ fn player_fire(
     let mut knocked = Vec::new();
     let mut hit_rival = false;
     for pellet in pellet_dirs(dir, &spec, &mut rng.0) {
-        let (distance, hit) = ray::cast(origin, pellet, spec.range, &walls.0, &targets);
+        let (distance, hit) = ray::cast(origin, pellet, spec.range, &walls.0.along(origin, pellet, spec.range), &targets);
         let shove = pellet * (60.0 + spec.damage * 1.5);
         match hit {
             Some(Hit::Person(entity, true)) => {
@@ -373,7 +373,8 @@ fn tumble(
         }
         let speed = body.vel.length();
         let flying = body.airborne();
-        pos.0 = body.step(pos.0, dt, &walls.0);
+        let near = walls.0.around(pos.0, speed * dt + 8.0);
+        pos.0 = body.step(pos.0, dt, &near);
         // Spinning freely in the air, dragged round by the slide on the ground.
         heading.0 += body.spin * if flying { 0.8 } else { (speed / 90.0).min(1.0) } * dt;
         stack.frame = if body.airborne() { FLY_FRAME } else { DOWN_FRAME };

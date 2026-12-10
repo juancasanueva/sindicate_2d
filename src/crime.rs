@@ -3,12 +3,13 @@
 use bevy::prelude::*;
 
 use crate::art::textures;
-use crate::city::layout::{BLOCK, Dir, GRID, ROAD_HALF, lane_point, nearest_line};
+use crate::city::island::IslandPlan;
+use crate::city::layout::{BLOCK, Dir, ROAD_HALF, nearest_line};
 use crate::game::{GameRng, GameSet, dt};
 use crate::heli::Searchlight;
 use crate::hud::Toast;
 use crate::projection::z;
-use crate::city::Walls;
+use crate::city::{City, Walls};
 use crate::combat::police::{ARMED_HEAT, Deployed, Officer, Rival};
 use crate::combat::ray;
 use crate::jobs::Wallet;
@@ -154,19 +155,11 @@ pub fn chase_goal(sees: bool, player: Vec2, last: Option<Vec2>, search: Option<V
     search.or(last).unwrap_or(player)
 }
 
-/// A lane point for a new cruiser: `DISPATCH_RING` from `around` (the last
-/// known position) and no closer than `DISPATCH_CLEAR` to the `player`.
-pub fn dispatch_spot(rng: &mut crate::util::rng::Rng, around: Vec2, player: Vec2) -> Option<Vec2> {
-    for _ in 0..20 {
-        let dir = *rng.pick(&Dir::ALL);
-        let road = rng.range_i32(0, GRID);
-        let along = rng.range_i32(0, GRID - 1) as f32 * BLOCK + rng.range_f32(ROAD_HALF + 20.0, BLOCK - ROAD_HALF - 20.0);
-        let pos = lane_point(dir, road, along);
-        if DISPATCH_RING.contains(&pos.distance(around)) && pos.distance(player) >= DISPATCH_CLEAR {
-            return Some(pos);
-        }
-    }
-    None
+/// A lane point for a new cruiser on a road of the island: `DISPATCH_RING`
+/// from `around` (the last known position) and no closer than
+/// `DISPATCH_CLEAR` to the `player`. A few tries a call; none may land.
+pub fn dispatch_spot(plan: &IslandPlan, rng: &mut crate::util::rng::Rng, around: Vec2, player: Vec2) -> Option<Vec2> {
+    plan.try_lane_spot(rng, around, DISPATCH_RING, &Dir::ALL, 40, |p| p.distance(player) >= DISPATCH_CLEAR).map(|s| s.pos)
 }
 
 /// Backs a cruiser out of a wall or post it drove into.
@@ -265,7 +258,7 @@ fn apply_heat(
         heat.calm = 0.0;
         crime = true;
     }
-    let seen = police.iter().chain(&officers).any(|p| sees(p.0, player.0, &walls.0))
+    let seen = police.iter().chain(&officers).any(|p| sees(p.0, player.0, &walls.0.between(p.0, player.0)))
         || lights.iter().any(|(spot, light)| light.lights(spot.0, player.0));
     heat.tick(dt(&time), seen);
     last.now = seen;
@@ -292,12 +285,13 @@ fn police_drive(
     mut police: Query<Patrol, With<PoliceDriver>>,
     heat: Res<Heat>,
     last: Res<LastSeen>,
-    walls: Res<Walls>,
+    (city, walls): (Res<City>, Res<Walls>),
     mut rng: ResMut<GameRng>,
 ) {
     let (driver, player) = player.into_inner();
+    let plan = city.plan();
     let target = driver.driving.and_then(|e| player_cars.get(e).ok()).map(|c| c.state);
-    let sight = |p: Vec2| sees(p, player.0, &walls.0);
+    let sight = |p: Vec2| sees(p, player.0, &walls.0.between(p, player.0));
     // Rank the cars closing in by distance: the nearest takes the front.
     let mut closing: Vec<(Entity, f32)> = police
         .iter()
@@ -311,11 +305,11 @@ fn police_drive(
         if heat.level <= 0.0 {
             // Called off: cruise away from the player.
             let away = car.state.pos + (car.state.pos - player.0).normalize_or_zero() * 200.0;
-            car.input = seek(&car.state, police_target(car.state.pos, away), 90.0);
+            car.input = seek(&car.state, police_target(plan, car.state.pos, away), 90.0);
             continue;
         }
         if let (Some(target), Some(role)) = (target, closing.iter().position(|(e, _)| *e == entity)) {
-            let (goal, cruise) = police_goal(role, &car.state, &target);
+            let (goal, cruise) = police_goal(plan, role, &car.state, &target);
             car.input = seek(&car.state, goal, cruise);
             continue;
         }
@@ -325,12 +319,12 @@ fn police_drive(
         let goal = chase_goal(spotted, player.0, Some(known), spot);
         if !spotted && car.state.pos.distance(goal) < ARRIVED {
             // Got there and nobody in sight: try the roads around it.
-            commands.entity(entity).insert(Searching { around: known, spot: search_spot(known, &mut rng.0) });
+            commands.entity(entity).insert(Searching { around: known, spot: search_spot(plan, known, &mut rng.0) });
         } else if search.is_some() && spot.is_none() {
             commands.entity(entity).remove::<Searching>();
         }
         let cruise = if spot.is_some() { SEARCH_CRUISE } else { 230.0 };
-        let input = seek(&car.state, police_target(car.state.pos, goal), cruise);
+        let input = seek(&car.state, police_target(plan, car.state.pos, goal), cruise);
         car.input = match wedged {
             Some(mut wedged) => wedged.0.drive(input, car.state.vel.length(), dt(&time)),
             None => {
@@ -350,7 +344,7 @@ fn dispatch_police(
     mut images: ResMut<Assets<Image>>,
     art: Res<CarArt>,
     beam: Res<BeamImage>,
-    glow: Res<SirenGlowImage>,
+    (glow, city): (Res<SirenGlowImage>, Res<City>),
     mut rng: ResMut<GameRng>,
     last: Res<LastSeen>,
     player: Single<&WorldPos, With<Player>>,
@@ -376,7 +370,7 @@ fn dispatch_police(
     }
     // From around where the player was last seen, heading there.
     let around = last.pos.unwrap_or(player);
-    if let Some(pos) = dispatch_spot(&mut rng.0, around, player) {
+    if let Some(pos) = dispatch_spot(city.plan(), &mut rng.0, around, player) {
         let heading = (around - pos).to_angle();
         let car = spawn_cruiser(&mut commands, &mut images, &art, &beam, &glow, pos, heading);
         commands.entity(car).insert(PoliceDriver);
@@ -405,10 +399,11 @@ pub fn spawn_cruiser(
 
 /// Where the police block the road ahead of a car at `pos` moving at `vel`:
 /// the middle of a block (clear of both intersections) on the road it drives
-/// along, `ROADBLOCK_AHEAD` ahead of it, inside the city. Returns that point on
-/// the road's center line and the direction of travel; `None` when the car is
-/// slow, off the roads, or about to leave the city.
-pub fn roadblock_spot(pos: Vec2, vel: Vec2) -> Option<(Vec2, Dir)> {
+/// along, `ROADBLOCK_AHEAD` ahead of it, with that road running unbroken
+/// from the car to it (no bridge, no gap). Returns that point on the road's
+/// center line and the direction of travel; `None` when the car is slow, off
+/// the roads, or its road ends before then.
+pub fn roadblock_spot(plan: &IslandPlan, pos: Vec2, vel: Vec2) -> Option<(Vec2, Dir)> {
     if vel.length() < ROADBLOCK_MIN_SPEED {
         return None;
     }
@@ -425,10 +420,21 @@ pub fn roadblock_spot(pos: Vec2, vel: Vec2) -> Option<(Vec2, Dir)> {
     }
     let sign = dir.vec().x + dir.vec().y;
     let ahead = |mid: f32| (mid - along) * sign;
-    let mid = (0..GRID)
+    let here = (along / BLOCK).floor() as i32;
+    let reach = (ROADBLOCK_AHEAD.end / BLOCK).ceil() as i32 + 1;
+    let mid = (here - reach..=here + reach)
         .map(|block| (block as f32 + 0.5) * BLOCK)
         .filter(|&mid| ROADBLOCK_AHEAD.contains(&ahead(mid)))
         .min_by(|a, b| ahead(*a).total_cmp(&ahead(*b)))?;
+    // Every block of road from the car's to the roadblock's is there, and none is a bridge.
+    let (from, to) = (here.min((mid / BLOCK).floor() as i32), here.max((mid / BLOCK).floor() as i32));
+    let unbroken = (from..=to).all(|block| {
+        let at = (block as f32 + 0.5) * BLOCK;
+        matches!(plan.lane_road(dir, road, at), Some(crate::city::island::RoadKind::Street | crate::city::island::RoadKind::Shore))
+    });
+    if !unbroken {
+        return None;
+    }
     let center = road as f32 * BLOCK;
     Some((if dir.is_vertical() { Vec2::new(center, mid) } else { Vec2::new(mid, center) }, dir))
 }
@@ -455,7 +461,7 @@ fn roadblocks(
     heat: Res<Heat>,
     mut timer: ResMut<RoadblockTimer>,
     mut images: ResMut<Assets<Image>>,
-    (art, beam, glow): (Res<CarArt>, Res<BeamImage>, Res<SirenGlowImage>),
+    (art, beam, glow, city): (Res<CarArt>, Res<BeamImage>, Res<SirenGlowImage>, Res<City>),
     player: Single<(&Player, &WorldPos)>,
     cars: Query<(&Car, &WorldPos)>,
     blocks: Query<(Entity, &WorldPos, Has<PlayerDriven>), With<Roadblock>>,
@@ -477,7 +483,7 @@ fn roadblocks(
         return;
     }
     let Some(car) = driver.driving.and_then(|e| cars.get(e).ok()).map(|(c, _)| c.state) else { return };
-    let Some((center, dir)) = roadblock_spot(car.pos, car.vel) else { return };
+    let Some((center, dir)) = roadblock_spot(city.plan(), car.pos, car.vel) else { return };
     let clear = |p: Vec2| cars.iter().all(|(_, other)| other.0.distance(p) > 26.0);
     // Mid-block, or a little either way if a parked car is in the way.
     for shift in [0.0, 36.0, -36.0] {
@@ -627,22 +633,36 @@ mod tests {
         assert_eq!(theft_heat(Theft::Cruiser, true), 2.0);
     }
 
+    fn plan() -> &'static IslandPlan {
+        &crate::city::test_island().plan
+    }
+
+    /// A signalled crossing with signalled crossings all round it, deep in the island.
+    fn inland_node() -> IVec2 {
+        let plan = plan();
+        let middle = plan.world_size() / 2.0;
+        let inland = |n: IVec2| Dir::ALL.iter().all(|d| plan.signalled(n + d.vec().as_ivec2())) && plan.signalled(n);
+        plan.nodes().iter().filter(|&n| inland(n)).min_by(|a, b| IslandPlan::node_pos(*a).distance(middle).total_cmp(&IslandPlan::node_pos(*b).distance(middle))).unwrap()
+    }
+
     #[test]
     fn new_cruisers_come_from_around_the_last_known_position() {
-        use crate::city::layout::on_road;
+        let plan = plan();
         let mut rng = crate::util::rng::Rng::new(5);
+        let at = IslandPlan::node_pos(inland_node());
         // Far from where the player is now.
-        let last = Vec2::new(2.0 * BLOCK, 2.0 * BLOCK);
-        let player = Vec2::new(6.0 * BLOCK, 6.0 * BLOCK);
-        // Seen right beside where the player stands now.
-        let near = (Vec2::new(4.0 * BLOCK, 4.0 * BLOCK), Vec2::new(4.0 * BLOCK + 90.0, 4.0 * BLOCK));
-        for (last, player) in [(last, player), near] {
-            let spots: Vec<Vec2> = (0..60).filter_map(|_| dispatch_spot(&mut rng, last, player)).collect();
-            assert!(spots.len() > 20, "only {} spots", spots.len());
+        let last = at;
+        let player = at + Vec2::new(4.0 * BLOCK, 4.0 * BLOCK);
+        // Seen right beside where the player stands now; and by the harbour.
+        let near = (at, at + Vec2::new(90.0, 0.0));
+        let docks = crate::city::test_island().contacts.teo;
+        for (last, player, most) in [(last, player, 20), (near.0, near.1, 20), (docks, docks, 10)] {
+            let spots: Vec<Vec2> = (0..60).filter_map(|_| dispatch_spot(plan, &mut rng, last, player)).collect();
+            assert!(spots.len() > most, "only {} spots around {last}", spots.len());
             for spot in spots {
                 assert!((320.0..480.0).contains(&spot.distance(last)), "{spot} is {} from the last known spot", spot.distance(last));
                 assert!(spot.distance(player) >= 250.0, "{spot} on top of the player");
-                assert!(on_road(spot));
+                assert!(plan.on_road(spot) && !plan.is_water(spot), "{spot} off the roads");
             }
         }
     }
@@ -656,7 +676,8 @@ mod tests {
         world.init_resource::<Messages<Offense>>();
         world.insert_resource(Heat { level: heat, calm: 0.0 });
         world.insert_resource(last);
-        world.insert_resource(crate::city::Walls(walls));
+        world.insert_resource(crate::city::Walls::new(walls));
+        world.insert_resource(crate::city::test_city());
         world.insert_resource(GameRng(crate::util::rng::Rng::new(1)));
         let player = world.spawn((Player { driving: None }, WorldPos(player))).id();
         let car = Car { state: CarState::new(cruiser, 0.0), spec: CarSpec::POLICE, input: CarInput::default(), health: 100.0, kind: CarKind::Police };
@@ -667,7 +688,7 @@ mod tests {
     #[test]
     fn unseen_cruisers_head_for_the_last_known_position() {
         use bevy::ecs::system::RunSystemOnce;
-        let at = Vec2::splat(2.0 * BLOCK);
+        let at = IslandPlan::node_pos(inland_node());
         // The player is down the road ahead, behind a building; last seen up the cross road.
         let player = at + Vec2::new(150.0, 0.0);
         let last = at + Vec2::new(0.0, 150.0);
@@ -679,7 +700,7 @@ mod tests {
             cars.single(&world).unwrap().input
         };
         let state = crate::vehicle::physics::CarState::new(at, 0.0);
-        let to = |goal: Vec2| seek(&state, police_target(at, goal), 230.0);
+        let to = |goal: Vec2| seek(&state, police_target(plan(), at, goal), 230.0);
         assert_ne!(to(last), to(player), "the two goals steer apart");
         assert_eq!(input(vec![building]), to(last), "out of sight: where they were last seen");
         assert_eq!(input(vec![]), to(player), "in sight: the player");
@@ -688,7 +709,7 @@ mod tests {
     #[test]
     fn seeing_the_player_or_a_crime_updates_the_last_known_position() {
         use bevy::ecs::system::RunSystemOnce;
-        let at = Vec2::splat(2.0 * BLOCK);
+        let at = IslandPlan::node_pos(inland_node());
         let player = at + Vec2::new(150.0, 0.0);
         let old = at - Vec2::new(300.0, 0.0);
         let building = Rect::new(at.x + 60.0, at.y - 40.0, at.x + 90.0, at.y + 40.0);
@@ -700,7 +721,7 @@ mod tests {
         assert_eq!(known(&world), (Some(old), false), "hidden");
 
         // In plain sight: they know where the player is.
-        world.resource_mut::<crate::city::Walls>().0.clear();
+        *world.resource_mut::<crate::city::Walls>() = crate::city::Walls::new(Vec::new());
         world.run_system_once(apply_heat).unwrap();
         assert_eq!(known(&world), (Some(player), true), "seen");
 
@@ -721,7 +742,8 @@ mod tests {
     }
 
     fn assert_good_spot(pos: Vec2, vel: Vec2) -> (Vec2, Dir) {
-        let (spot, dir) = roadblock_spot(pos, vel).unwrap_or_else(|| panic!("no spot for {pos} {vel}"));
+        let plan = plan();
+        let (spot, dir) = roadblock_spot(plan, pos, vel).unwrap_or_else(|| panic!("no spot for {pos} {vel}"));
         assert_eq!(dir.vec(), vel.normalize(), "travel direction");
         let (along, across) = if dir.is_vertical() { (spot.y, spot.x) } else { (spot.x, spot.y) };
         let (from, side) = if dir.is_vertical() { (pos.y, pos.x) } else { (pos.x, pos.y) };
@@ -729,44 +751,80 @@ mod tests {
         let ahead = (along - from) * (dir.vec().x + dir.vec().y);
         assert!(ROADBLOCK_AHEAD.contains(&ahead), "{ahead} ahead");
         assert_eq!(along.rem_euclid(BLOCK), BLOCK / 2.0, "mid-block");
-        let size = crate::city::layout::city_size();
-        assert!((0.0..=size).contains(&spot.x) && (0.0..=size).contains(&spot.y), "{spot} inside the city");
+        assert!(plan.on_road(spot) && plan.road_at(spot) != Some(crate::city::island::RoadKind::Bridge), "{spot} on a road, not a bridge");
         (spot, dir)
+    }
+
+    /// The longest straight run of streets east-west: its row and first and last block.
+    fn long_street() -> (i32, i32, i32) {
+        let plan = plan();
+        let mut best = (0, 0, 0);
+        for y in 0..=plan.size.y {
+            let mut run = 0;
+            for x in 0..=plan.size.x {
+                if plan.road(IVec2::new(x, y), Dir::East) == Some(crate::city::island::RoadKind::Street) {
+                    run += 1;
+                    if run > best.2 - best.1 {
+                        best = (y, x + 1 - run, x + 1);
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        best
     }
 
     #[test]
     fn roadblocks_go_up_ahead_on_the_players_road() {
-        let road = 3.0 * BLOCK;
-        assert_good_spot(Vec2::new(300.0, road + 10.0), Vec2::new(150.0, 0.0));
-        assert_good_spot(Vec2::new(1200.0, road - 8.0), Vec2::new(-150.0, 0.0));
-        assert_good_spot(Vec2::new(road - 20.0, 200.0), Vec2::new(0.0, 200.0));
-        assert_good_spot(Vec2::new(road + 5.0, 1300.0), Vec2::new(0.0, -90.0));
+        let (y, x0, x1) = long_street();
+        assert!(x1 - x0 >= 6, "a long street: {x0}..{x1}");
+        let road = y as f32 * BLOCK;
+        assert_good_spot(Vec2::new((x0 as f32 + 0.3) * BLOCK, road + 10.0), Vec2::new(150.0, 0.0));
+        assert_good_spot(Vec2::new((x1 as f32 - 0.3) * BLOCK, road - 8.0), Vec2::new(-150.0, 0.0));
+        let n = inland_node();
+        let x = n.x as f32 * BLOCK;
+        assert_good_spot(Vec2::new(x - 20.0, n.y as f32 * BLOCK - 100.0), Vec2::new(0.0, 200.0));
+        assert_good_spot(Vec2::new(x + 5.0, n.y as f32 * BLOCK + 100.0), Vec2::new(0.0, -90.0));
         // Through an intersection it follows the way the car moves.
-        let (spot, dir) = assert_good_spot(Vec2::new(road, road), Vec2::new(0.0, 120.0));
-        assert_eq!((dir, spot.x), (Dir::North, road));
+        let (spot, dir) = assert_good_spot(IslandPlan::node_pos(n), Vec2::new(0.0, 120.0));
+        assert_eq!((dir, spot.x), (Dir::North, x));
     }
 
     #[test]
-    fn no_roadblock_off_the_road_when_slow_or_at_the_city_edge() {
-        let road = 3.0 * BLOCK;
-        assert_eq!(roadblock_spot(Vec2::splat(2.5 * BLOCK), Vec2::new(150.0, 0.0)), None, "inside a block");
-        assert_eq!(roadblock_spot(Vec2::new(300.0, road), Vec2::new(10.0, 0.0)), None, "barely moving");
-        assert_eq!(roadblock_spot(Vec2::new(300.0, road), Vec2::ZERO), None, "parked");
-        let edge = crate::city::layout::city_size() - 150.0;
-        assert_eq!(roadblock_spot(Vec2::new(edge, road), Vec2::new(150.0, 0.0)), None, "nothing ahead but the edge");
-        assert_eq!(roadblock_spot(Vec2::new(road + 40.0, 500.0), Vec2::new(0.0, 150.0)), None, "on the sidewalk");
+    fn no_roadblock_off_the_road_when_slow_or_where_the_road_ends() {
+        let plan = plan();
+        let n = inland_node();
+        let road = n.y as f32 * BLOCK;
+        let at = IslandPlan::node_pos(n);
+        assert_eq!(roadblock_spot(plan, at + Vec2::splat(BLOCK / 2.0), Vec2::new(150.0, 0.0)), None, "inside a block");
+        assert_eq!(roadblock_spot(plan, Vec2::new(at.x + 30.0, road), Vec2::new(10.0, 0.0)), None, "barely moving");
+        assert_eq!(roadblock_spot(plan, Vec2::new(at.x + 30.0, road), Vec2::ZERO), None, "parked");
+        assert_eq!(roadblock_spot(plan, Vec2::new(at.x + 40.0, at.y + 100.0), Vec2::new(0.0, 150.0)), None, "on the sidewalk");
+        // Heading out over a quay at the coast: the road ends there.
+        let corner = plan
+            .nodes()
+            .iter()
+            .find(|&n| plan.road(n, Dir::North).is_none() && plan.road(n, Dir::South).is_some() && plan.road(n - IVec2::Y, Dir::South).is_some())
+            .unwrap();
+        let coming = IslandPlan::node_pos(corner) - Vec2::Y * 100.0;
+        assert_eq!(roadblock_spot(plan, coming, Vec2::new(0.0, 150.0)), None, "nothing ahead but the water");
+        // Heading onto a bridge: no roadblock on it.
+        let bridge = plan.bridges[0];
+        let dir = (bridge.to - bridge.from).as_vec2().normalize();
+        let before = IslandPlan::node_pos(bridge.from) - dir * 60.0;
+        assert_eq!(roadblock_spot(plan, before, dir * 150.0), None, "a bridge ahead");
     }
 
     #[test]
     fn roadblock_cruisers_close_both_lanes() {
-        use crate::city::layout::on_road;
         for dir in Dir::ALL {
-            let center = Vec2::new(4.5 * BLOCK, 2.0 * BLOCK);
-            let center = if dir.is_vertical() { Vec2::new(center.y, center.x) } else { center };
+            let n = inland_node().as_vec2();
+            let center = if dir.is_vertical() { Vec2::new(n.x, n.y + 0.5) * BLOCK } else { Vec2::new(n.x + 0.5, n.y) * BLOCK };
             let cars = roadblock_cars(center, dir);
             let across = dir.vec().perp();
             for (pos, heading) in cars {
-                assert!(on_road(pos));
+                assert!(plan().on_road(pos));
                 // Parked across the road, not along it.
                 assert!(Vec2::from_angle(heading).dot(dir.vec()).abs() < 0.3, "{dir:?}");
             }

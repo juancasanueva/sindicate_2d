@@ -15,8 +15,9 @@ use self::physics::{CarInput, CarSpec, CarState};
 use crate::art::models::{self, palette};
 use crate::art::textures;
 use crate::audio::{Sfx, Sound};
-use crate::city::{SignalClock, Walls};
-use crate::city::layout::{self, BLOCK, Dir, GRID, ROAD_HALF, lane_point, on_grid};
+use crate::city::island::IslandPlan;
+use crate::city::layout::{self, BLOCK, Dir, ROAD_HALF, lane_point};
+use crate::city::{City, SignalClock, Walls};
 use crate::game::{GameRng, GameSet, dt};
 use crate::player::Player;
 use crate::projection::{self, SQUASH, z};
@@ -228,8 +229,10 @@ type Blocker = (Entity, &'static WorldPos, Has<TrafficDriver>, Has<PlayerDriven>
 /// Who, if anyone, is driving a car.
 type Driven = (Has<PlayerDriven>, Has<TrafficDriver>, Has<PoliceDriver>);
 
+#[allow(clippy::too_many_arguments)]
 fn traffic_ai(
     time: Res<Time>,
+    city: Res<City>,
     clock: Res<SignalClock>,
     mut rng: ResMut<GameRng>,
     mut drivers: Query<(Entity, &mut Car, &mut TrafficDriver)>,
@@ -238,11 +241,11 @@ fn traffic_ai(
 ) {
     let dt = dt(&time);
     for (entity, mut car, mut driver) in &mut drivers {
-        driver.route.update(car.state.pos, &mut rng.0);
+        driver.route.update(city.plan(), car.state.pos, &mut rng.0);
         let mut input = ai::seek(&car.state, driver.route.target(), 85.0);
 
         let light = layout::signal_light(driver.route.dir.is_vertical(), clock.0);
-        if let Some(distance) = ai::stop_distance(&driver.route, car.state.pos, light) {
+        if let Some(distance) = ai::stop_distance(city.plan(), &driver.route, car.state.pos, light) {
             input.throttle = input.throttle.min(ai::brake_for(&car.state, distance));
         }
 
@@ -300,7 +303,8 @@ fn drive_cars(
             state.vel = water::water_drag(state.vel, dt);
         }
         let toward = state.vel.try_normalize().unwrap_or(state.forward());
-        let impact = physics::collide_with_walls(&mut state, &walls.0);
+        let near = walls.0.around(state.pos, physics::WALL_REACH);
+        let impact = physics::collide_with_walls(&mut state, &near);
         car.state = state;
         if impact > 30.0 {
             impacts.write(CarImpact { car: entity, other: None, speed: impact, toward });
@@ -345,18 +349,19 @@ const TRAFFIC_SPAWN: std::ops::Range<f32> = 300.0..600.0;
 const TRAFFIC_REACH: i32 = 4;
 
 /// A lane point mid-block where new traffic might start, near `center`: a
-/// road line and a block within reach of the center's, every one alike.
-/// Returns the direction, the road line and the point.
-pub fn traffic_candidate(rng: &mut crate::util::rng::Rng, center: Vec2) -> (Dir, i32, Vec2) {
+/// road line and a block within reach of the center's, every one alike, if
+/// a road runs there (bridges included). Returns the direction, the road
+/// line and the point.
+pub fn traffic_candidate(plan: &IslandPlan, rng: &mut crate::util::rng::Rng, center: Vec2) -> Option<(Dir, i32, Vec2)> {
     let dir = *rng.pick(&Dir::ALL);
     // A north/south road runs on an x line; an east/west one on a y line.
     let (across, along) = if dir.is_vertical() { (center.x, center.y) } else { (center.y, center.x) };
     let near = layout::nearest_line(across);
-    let road = rng.range_i32((near - TRAFFIC_REACH).max(0), (near + TRAFFIC_REACH).min(GRID));
-    let here = ((along / BLOCK).floor() as i32).clamp(0, GRID - 1);
-    let block = rng.range_i32((here - TRAFFIC_REACH).max(0), (here + TRAFFIC_REACH).min(GRID - 1)) as f32;
+    let road = rng.range_i32(near - TRAFFIC_REACH, near + TRAFFIC_REACH);
+    let here = (along / BLOCK).floor() as i32;
+    let block = rng.range_i32(here - TRAFFIC_REACH, here + TRAFFIC_REACH) as f32;
     let along = block * BLOCK + rng.range_f32(ROAD_HALF + 20.0, BLOCK - ROAD_HALF - 20.0);
-    (dir, road, lane_point(dir, road, along))
+    plan.lane_road(dir, road, along).is_some().then(|| (dir, road, lane_point(dir, road, along)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -365,6 +370,7 @@ fn maintain_traffic(
     mut images: ResMut<Assets<Image>>,
     art: Res<CarArt>,
     beam: Res<BeamImage>,
+    city: Res<City>,
     mut rng: ResMut<GameRng>,
     player: Single<&WorldPos, With<Player>>,
     traffic: Query<(Entity, &WorldPos), With<TrafficDriver>>,
@@ -382,15 +388,12 @@ fn maintain_traffic(
     // A few per frame at most, placed off-screen on a lane mid-block.
     for _ in 0..TRAFFIC_TARGET.saturating_sub(count).min(2) {
         let rng = &mut rng.0;
-        let (dir, road, pos) = traffic_candidate(rng, player);
+        let Some((dir, road, pos)) = traffic_candidate(city.plan(), rng, player) else { continue };
         let dist = pos.distance(player);
         if !TRAFFIC_SPAWN.contains(&dist) || all_cars.iter().any(|p| p.0.distance(pos) < 50.0) {
             continue;
         }
         let route = Route::new(dir, road, pos);
-        if !on_grid(route.crossing) {
-            continue;
-        }
         let heading = dir.vec().to_angle();
         let car = spawn_civilian(&mut commands, &mut images, &art, &beam, rng, pos, heading);
         commands.entity(car).insert(TrafficDriver { route, blocked: 0.0, honk_in: 0.0 });
@@ -424,29 +427,35 @@ mod tests {
     use crate::util::rng::Rng;
 
     #[test]
-    fn new_traffic_is_tried_all_around_the_player_and_only_near_them() {
+    fn new_traffic_is_tried_all_around_the_player_on_island_roads_only() {
+        let plan = &crate::city::test_island().plan;
         let mut rng = Rng::new(3);
-        for center in [Vec2::new(800.0, 800.0), Vec2::new(20.0, 30.0), Vec2::new(1500.0, 200.0), Vec2::new(700.0, -60.0)] {
+        let island = crate::city::test_island();
+        let shore = plan.quay_edges(Dir::North)[0];
+        for center in [island.city.garage_drop, island.contacts.teo, shore, plan.bridges[0].deck().center()] {
             let mut hits = 0;
+            let mut tries = 0;
             let mut seen = std::collections::HashSet::new();
             for _ in 0..4000 {
-                let (dir, road, pos) = traffic_candidate(&mut rng, center);
-                assert!(on_grid(road) && layout::on_road(pos), "{pos} off the roads");
+                let Some((dir, road, pos)) = traffic_candidate(plan, &mut rng, center) else { continue };
+                tries += 1;
+                assert!(plan.on_road(pos) && !plan.is_water(pos), "{pos} off the roads");
+                assert!(plan.lane_road(dir, road, if dir.is_vertical() { pos.y } else { pos.x }).is_some());
                 assert_eq!(pos, lane_point(dir, road, if dir.is_vertical() { pos.y } else { pos.x }));
+                assert!(Route::new(dir, road, pos).on_plan(plan));
                 if TRAFFIC_SPAWN.contains(&pos.distance(center)) {
                     hits += 1;
-                    seen.insert((dir.is_vertical(), road));
+                    seen.insert((dir.is_vertical(), road, (if dir.is_vertical() { pos.y } else { pos.x } / BLOCK).floor() as i32));
                 }
             }
-            // Most tries land in the ring (the whole-city lottery did far worse).
-            assert!(hits > 4000 / 5, "{center}: {hits} of 4000 in the ring");
-            // Every road through the ring is tried: the reach covers the ring.
-            for road in 0..=GRID {
-                let c = road as f32 * BLOCK;
-                for (vertical, across) in [(true, center.x), (false, center.y)] {
-                    if (c - across).abs() + layout::LANE < TRAFFIC_SPAWN.end - 60.0 {
-                        assert!(seen.contains(&(vertical, road)), "{center}: road {road} (vertical {vertical}) never tried");
-                    }
+            // Most tries that land on a road land in the ring.
+            assert!(hits > tries / 5, "{center}: {hits} of {tries} in the ring");
+            // Every road segment through the ring is tried.
+            for s in plan.segments() {
+                let (vertical, road, block) = if s.horizontal() { (false, s.a.y, s.a.x) } else { (true, s.a.x, s.a.y) };
+                let mid = (s.a.as_vec2() + s.b.as_vec2()) / 2.0 * BLOCK;
+                if TRAFFIC_SPAWN.contains(&mid.distance(center)) && mid.distance(center) < TRAFFIC_SPAWN.end - 60.0 {
+                    assert!(seen.contains(&(vertical, road, block)), "{center}: segment {s:?} never tried");
                 }
             }
         }

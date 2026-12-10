@@ -2,7 +2,7 @@
 //! up (the streets run straight, unlike the turned camera). The game keeps
 //! running underneath, so police dots move while you read it.
 //!
-//! The picture is the minimap's base map (roads, blocks, the quay, the Cut,
+//! The picture is the minimap's base map (roads, blocks, the quays, the sea,
 //! landmarks) with each district tinted; names, contacts, caches, police,
 //! the job target, the GPS route and the player are UI nodes over it.
 
@@ -15,7 +15,8 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 use super::minimap::{BUILDING, LANDMARK, LOT, MapMarker, Minimap, gps_route};
 use crate::city::City;
-use crate::city::layout::{BLOCK, District, FAR_BANK, GRID, LandmarkKind, QUAY_EDGE, city_size, district_at, district_of_block};
+use crate::city::island::IslandPlan;
+use crate::city::layout::{BLOCK, District, LandmarkKind};
 use crate::combat::weapons::{Cache, Weapon};
 use crate::game::GameSet;
 use crate::jobs::Waypoint;
@@ -92,6 +93,7 @@ pub fn district_tint(district: District) -> [u8; 3] {
         District::KettleRow => [190, 100, 64],
         District::LanternMile => [214, 90, 180],
         District::Cutwater => [70, 160, 150],
+        District::Saltgarden => [120, 180, 80],
     }
 }
 
@@ -102,13 +104,13 @@ fn blend(base: Rgba, tint: [u8; 3], k: f32) -> Rgba {
 
 /// Where a district's name goes: the center of its block nearest the middle
 /// of all its blocks (so an L-shaped district gets its label on itself).
-pub fn district_label_spots() -> Vec<(District, Vec2)> {
+pub fn district_label_spots(plan: &IslandPlan) -> Vec<(District, Vec2)> {
     District::ALL
         .iter()
         .map(|&district| {
-            let centers: Vec<Vec2> = (0..GRID)
-                .flat_map(|y| (0..GRID).map(move |x| IVec2::new(x, y)))
-                .filter(|&b| district_of_block(b) == district)
+            let centers: Vec<Vec2> = plan
+                .land_blocks()
+                .filter(|&b| plan.quarter(b) == Some(district))
                 .map(|b| (b.as_vec2() + 0.5) * BLOCK)
                 .collect();
             let mean = centers.iter().sum::<Vec2>() / centers.len() as f32;
@@ -228,8 +230,8 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, minimap: Res
     let base = minimap.base();
     let (size, bounds) = (base.size(), base.bounds());
     let rgba = base.north_up_rgba(|world, color| match color {
-        c if c == BUILDING => blend(c, district_tint(district_at(world)), 0.35),
-        c if c == LOT => blend(c, district_tint(district_at(world)), 0.18),
+        c if c == BUILDING => blend(c, district_tint(city.plan().quarter_at(world)), 0.35),
+        c if c == LOT => blend(c, district_tint(city.plan().quarter_at(world)), 0.18),
         c if c == LANDMARK => LANDMARK_FILL,
         c => c,
     });
@@ -277,7 +279,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, minimap: Res
                 BorderColor::all(EDGE),
             ))
             .with_children(|frame| {
-                for (district, spot) in district_label_spots() {
+                for (district, spot) in district_label_spots(city.plan()) {
                     let [r, g, b] = district_tint(district);
                     let light = Color::srgb_u8(r.saturating_add(60), g.saturating_add(60), b.saturating_add(60));
                     frame.spawn(tag(map_percent(bounds, spot), 0.0, district.name(), 22.0, light));
@@ -286,8 +288,8 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, minimap: Res
                 for (name, spot) in landmarks {
                     frame.spawn(tag(map_percent(bounds, spot), -12.0, name, 11.0, LANDMARK_TEXT));
                 }
-                let cut = Vec2::new(city_size() / 2.0, (QUAY_EDGE + FAR_BANK) / 2.0);
-                frame.spawn(tag(map_percent(bounds, cut), 0.0, "THE CUT", 18.0, Color::srgb(0.55, 0.72, 0.95)));
+                let harbour = city.plan().basin.world().center();
+                frame.spawn(tag(map_percent(bounds, harbour), 0.0, "HARBOUR", 14.0, Color::srgb(0.55, 0.72, 0.95)));
                 frame.spawn((Node { position_type: PositionType::Absolute, width: percent(100), height: percent(100), ..default() }, MapOverlay));
             });
 
@@ -336,7 +338,7 @@ fn toggle(keys: Res<ButtonInput<KeyCode>>, mut map: ResMut<CityMap>, mut root: S
 fn redraw(
     mut commands: Commands,
     time: Res<Time>,
-    map: Res<CityMap>,
+    (map, city): (Res<CityMap>, Res<City>),
     minimap: Res<Minimap>,
     art: Res<MapArt>,
     waypoint: Res<Waypoint>,
@@ -358,7 +360,7 @@ fn redraw(
     overlay.despawn_related::<Children>();
     overlay.with_children(|o| {
         if let Some(target) = waypoint.0 {
-            let route = gps_route(pos.0, target);
+            let route = gps_route(city.plan(), pos.0, target);
             for leg in route.windows(2) {
                 let (a, b) = (p(leg[0]), p(leg[1]));
                 let (min, max) = (a.min(b), a.max(b));
@@ -422,10 +424,11 @@ mod tests {
 
     #[test]
     fn every_district_label_sits_on_its_own_district() {
-        let spots = district_label_spots();
+        let plan = &crate::city::test_island().plan;
+        let spots = district_label_spots(plan);
         assert_eq!(spots.len(), District::ALL.len());
         for (district, spot) in spots {
-            assert_eq!(district_of_block(block_of(spot)), district, "{district:?} label at {spot}");
+            assert_eq!(plan.quarter(block_of(spot)), Some(district), "{district:?} label at {spot}");
         }
     }
 
@@ -434,9 +437,9 @@ mod tests {
         let bounds = Rect::new(-100.0, -300.0, 1700.0, 1700.0);
         assert_eq!(map_percent(bounds, Vec2::new(-100.0, 1700.0)), Vec2::ZERO);
         assert_eq!(map_percent(bounds, Vec2::new(1700.0, -300.0)), Vec2::splat(100.0));
-        let water = map_percent(bounds, Vec2::new(800.0, QUAY_EDGE - 50.0));
-        let north = map_percent(bounds, Vec2::new(800.0, city_size()));
-        assert!(water.y > north.y, "the Cut is below the north edge");
+        let south = map_percent(bounds, Vec2::new(800.0, -50.0));
+        let north = map_percent(bounds, Vec2::new(800.0, 1600.0));
+        assert!(south.y > north.y, "the south is below the north");
     }
 
     #[test]

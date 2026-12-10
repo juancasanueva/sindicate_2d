@@ -8,7 +8,8 @@ use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
-use crate::city::layout::{BLOCK, EDGE, FAR_BANK, QUAY_EDGE, ROAD_HALF, SIDEWALK, city_size, nearest_line, on_quay, shows_water};
+use crate::city::island::{IslandPlan, RoadKind, SHORE};
+use crate::city::layout::{BLOCK, Dir, QUAY, ROAD_HALF, SIDEWALK, block_of, nearest_line};
 use crate::projection::{PPU, SQUASH, from_screen, to_camera, to_screen};
 use crate::stacking::raster::StackImage;
 use crate::stacking::sheet::{CLEAR, Rgba};
@@ -77,17 +78,17 @@ fn tint(c: [u8; 3], delta: i32) -> Rgba {
     [f(c[0]), f(c[1]), f(c[2]), 255]
 }
 
-/// Margin of ground drawn around the city, in world units.
+/// Margin of ground (open sea) drawn around the island's map, in world units.
 pub const GROUND_MARGIN: f32 = 140.0;
 
-/// The world area the ground image covers: the city with a margin, and to
-/// the south the quay, the Cut and its far bank.
-pub fn ground_area() -> Rect {
-    let size = city_size();
-    Rect::new(-GROUND_MARGIN, FAR_BANK - GROUND_MARGIN, size + GROUND_MARGIN, size + GROUND_MARGIN)
+/// The world area the ground covers: the island's whole map, open sea and
+/// all, with a margin.
+pub fn ground_area(plan: &IslandPlan) -> Rect {
+    let size = plan.world_size();
+    Rect::new(-GROUND_MARGIN, -GROUND_MARGIN, size.x + GROUND_MARGIN, size.y + GROUND_MARGIN)
 }
 
-/// The ground's pixel grid on screen: one image would cover `ground_area`
+/// The ground's pixel grid on screen: one image would cover the ground area
 /// from `min` (its bottom-left corner, whole screen pixels), `w` by `h`
 /// pixels. The ground is drawn in tiles that are windows of this grid, so
 /// every pixel is the same whichever tile draws it.
@@ -99,62 +100,50 @@ pub struct GroundGrid {
 }
 
 impl GroundGrid {
-    /// The grid over `ground_area`.
-    pub fn new() -> Self {
-        let area = ground_area();
+    /// The grid over the world area `area`.
+    pub fn new(area: Rect) -> Self {
         let corners = [area.min, Vec2::new(area.max.x, area.min.y), Vec2::new(area.min.x, area.max.y), area.max].map(to_screen);
         let min = corners.iter().copied().reduce(Vec2::min).unwrap();
         let max = corners.iter().copied().reduce(Vec2::max).unwrap();
         Self { min, w: (max.x - min.x) as usize, h: (max.y - min.y) as usize }
     }
-}
 
-impl Default for GroundGrid {
-    fn default() -> Self {
-        Self::new()
+    /// The world point at the middle of a pixel.
+    pub fn world(&self, col: usize, row: usize) -> Vec2 {
+        from_screen(Vec2::new(self.min.x + col as f32 + 0.5, self.min.y + self.h as f32 - row as f32 - 0.5))
     }
 }
 
-/// The city floor at column `col` (from the left) and `row` (from the top)
-/// of the ground grid, in screen space (already squashed).
-pub fn ground_pixel(grid: &GroundGrid, col: usize, row: usize) -> Rgba {
-    const ASPHALT: [u8; 3] = [33, 36, 50];
-    const PUDDLE: [u8; 3] = [20, 24, 40];
-    const SHEEN: [u8; 3] = [64, 74, 104];
+/// The island's floor at column `col` (from the left) and `row` (from the
+/// top) of the ground grid, in screen space (already squashed): streets,
+/// sidewalks and lots on the land; the quays, their wall faces and the water
+/// round every shore; bridge decks between their railings.
+pub fn ground_pixel(grid: &GroundGrid, plan: &IslandPlan, col: usize, row: usize) -> Rgba {
     const SIDEWALK_C: [u8; 3] = [56, 58, 70];
     const LOT: [u8; 3] = [38, 40, 48];
-    const VOID: [u8; 3] = [16, 17, 26];
-    const LINE: [u8; 3] = [150, 118, 52];
-    const STRIPE: [u8; 3] = [86, 90, 104];
+    const RAILING: [u8; 3] = [92, 94, 106];
+    const RAIL_POST: [u8; 3] = [60, 62, 72];
 
-    let size = city_size();
-    let screen_y = grid.min.y + grid.h as f32 - row as f32 - 0.5;
-    let world = from_screen(Vec2::new(grid.min.x + col as f32 + 0.5, screen_y));
+    let world = grid.world(col, row);
     let (wx, wy) = (world.x, world.y);
     let grain = ((hash(col as i32, row as i32, 7) - 0.5) * 6.0) as i32;
-    if wy < -ROAD_HALF {
-        return harbour(world, col, row, grain);
+    if let Some(kind) = plan.road_at(world) {
+        return road_pixel(plan, world, kind, grain);
     }
-    let inside = (-ROAD_HALF..=size + ROAD_HALF).contains(&wx) && (-ROAD_HALF..=size + ROAD_HALF).contains(&wy);
-    if !inside {
-        return tint(VOID, grain);
+    if plan.shows_water(world) {
+        return water_pixel(plan, world, col, row, grain);
+    }
+    if plan.on_rail(world) {
+        let along_x = (wy - nearest_line(wy) as f32 * BLOCK).abs() <= ROAD_HALF + 4.0;
+        let post = (if along_x { wx } else { wy }).rem_euclid(8.0) < 1.2;
+        return tint(if post { RAIL_POST } else { RAILING }, grain);
+    }
+    if !plan.is_land(block_of(world)) {
+        return quay_pixel(plan, world, grain);
     }
     let lx = wx - nearest_line(wx) as f32 * BLOCK;
     let ly = wy - nearest_line(wy) as f32 * BLOCK;
-    let on_v = lx.abs() <= ROAD_HALF;
-    let on_h = ly.abs() <= ROAD_HALF;
-
-    if on_v || on_h {
-        if puddle(wx, wy) > PUDDLE_LEVEL {
-            if puddle(wx, wy + 1.4) <= PUDDLE_LEVEL { tint(SHEEN, grain) } else { tint(PUDDLE, grain) }
-        } else if center_line(on_v, on_h, lx, wy) || center_line(on_h, on_v, ly, wx) {
-            tint(LINE, grain)
-        } else if crosswalk(on_v, on_h, lx, ly) || crosswalk(on_h, on_v, ly, lx) {
-            tint(STRIPE, grain)
-        } else {
-            tint(ASPHALT, grain + ((noise(wx, wy, 40.0, 3) - 0.5) * 10.0) as i32)
-        }
-    } else if lx.abs() <= ROAD_HALF + SIDEWALK || ly.abs() <= ROAD_HALF + SIDEWALK {
+    if lx.abs() <= ROAD_HALF + SIDEWALK || ly.abs() <= ROAD_HALF + SIDEWALK {
         let curb = lx.abs() <= ROAD_HALF + 1.0 || ly.abs() <= ROAD_HALF + 1.0;
         let seam = (wx.rem_euclid(8.0) < 1.0) || (wy.rem_euclid(8.0) < 1.0);
         if curb {
@@ -169,78 +158,127 @@ pub fn ground_pixel(grid: &GroundGrid, col: usize, row: usize) -> Rgba {
     }
 }
 
-/// A tile of the ground: columns `cols` and rows `rows` (counted from the
-/// top) of the ground grid. Returns the canvas and the screen position of its
-/// bottom-left corner.
-pub fn ground_tile(grid: &GroundGrid, cols: Range<usize>, rows: Range<usize>) -> (Canvas, Vec2) {
-    let (w, h) = (cols.len(), rows.len());
-    let mut px = Vec::with_capacity(w * h);
-    for row in rows.clone() {
-        px.extend(cols.clone().map(|col| ground_pixel(grid, col, row)));
+/// Asphalt with puddles, a dashed center line between crossings and zebra
+/// stripes before real crossings (where three or four roads meet); a bridge
+/// deck is paler concrete with expansion joints.
+fn road_pixel(plan: &IslandPlan, world: Vec2, kind: RoadKind, grain: i32) -> Rgba {
+    const ASPHALT: [u8; 3] = [33, 36, 50];
+    const DECK: [u8; 3] = [44, 46, 58];
+    const PUDDLE: [u8; 3] = [20, 24, 40];
+    const SHEEN: [u8; 3] = [64, 74, 104];
+    const LINE: [u8; 3] = [150, 118, 52];
+    const STRIPE: [u8; 3] = [86, 90, 104];
+    let (wx, wy) = (world.x, world.y);
+    let node = (world / BLOCK).round().as_ivec2();
+    let (lx, ly) = (wx - node.x as f32 * BLOCK, wy - node.y as f32 * BLOCK);
+    let on_v = lx.abs() <= ROAD_HALF;
+    let on_h = ly.abs() <= ROAD_HALF;
+    let crossing = plan.degree(node) >= 3;
+    if puddle(wx, wy) > PUDDLE_LEVEL {
+        if puddle(wx, wy + 1.4) <= PUDDLE_LEVEL { tint(SHEEN, grain) } else { tint(PUDDLE, grain) }
+    } else if center_line(on_v, on_h, lx, wy) || center_line(on_h, on_v, ly, wx) {
+        tint(LINE, grain)
+    } else if crossing && kind != RoadKind::Bridge && (crosswalk(on_v, on_h, lx, ly) || crosswalk(on_h, on_v, ly, lx)) {
+        tint(STRIPE, grain)
+    } else if kind == RoadKind::Bridge {
+        let joint = (if on_v { wy } else { wx }).rem_euclid(24.0) < 0.8;
+        tint(DECK, grain + if joint { -10 } else { ((noise(wx, wy, 30.0, 4) - 0.5) * 8.0) as i32 })
+    } else {
+        tint(ASPHALT, grain + ((noise(wx, wy, 40.0, 3) - 0.5) * 10.0) as i32)
     }
-    let corner = grid.min + Vec2::new(cols.start as f32, (grid.h - rows.end) as f32);
-    (Canvas { w, h, px }, corner)
 }
 
 const PUDDLE_LEVEL: f32 = 0.7;
 
-/// Height of the quay wall's face as the camera sees it, in world units south of the edge.
+/// Height of a quay wall's face as the camera sees it, in world units out from the edge.
 const QUAY_FACE: f32 = 4.0;
+/// How far out from a quay wall its shadow darkens the water.
+const QUAY_SHADOW: f32 = 10.0;
 
-/// The ground south of the city's southern road: the concrete quay with its
-/// crane rails and painted edge, the stone face of the quay wall, the dark
-/// rippling water of the Cut, and the far bank.
-fn harbour(world: Vec2, col: usize, row: usize, grain: i32) -> Rgba {
-    const CONCRETE: [u8; 3] = [62, 64, 72];
-    const RAIL: [u8; 3] = [34, 36, 44];
-    const EDGE_PAINT: [u8; 3] = [168, 138, 56];
+/// How far `p` (in the water) is out from a quay wall the camera sees: one
+/// to its north (the wall's south face) or to its west (its east face), up
+/// to `reach`; `None` further out. Bridge railings count as walls.
+fn out_from_wall(plan: &IslandPlan, p: Vec2, reach: f32) -> Option<f32> {
+    if plan.shows_water(p + Vec2::new(0.0, reach)) && plan.shows_water(p - Vec2::new(reach, 0.0)) {
+        return None;
+    }
+    let mut d = 0.5;
+    while d <= reach {
+        if !plan.shows_water(p + Vec2::new(0.0, d)) || !plan.shows_water(p - Vec2::new(d, 0.0)) {
+            return Some(d);
+        }
+        d += 0.5;
+    }
+    None
+}
+
+/// Open water: the stone face of the quay wall just below an edge the camera
+/// sees, then dark rippling water, darker in the wall's shadow.
+fn water_pixel(plan: &IslandPlan, world: Vec2, col: usize, row: usize, grain: i32) -> Rgba {
     const FACE: [u8; 3] = [40, 40, 48];
     const DEEP: [u8; 3] = [9, 14, 27];
     const SWELL: [u8; 3] = [18, 28, 48];
     const GLINT: [u8; 3] = [46, 62, 96];
-    const BANK: [u8; 3] = [26, 27, 34];
-    const VOID: [u8; 3] = [16, 17, 26];
     let (wx, wy) = (world.x, world.y);
-    if on_quay(world) {
-        // The cranes' rails run the length of the quay under their legs.
-        let rail = (wy - QUAY_EDGE - 9.0).abs() < 0.8 || (wy - QUAY_EDGE - 33.0).abs() < 0.8;
-        let seam = wx.rem_euclid(14.0) < 0.8 || (wy - QUAY_EDGE).rem_euclid(12.0) < 0.8;
-        return if wy < QUAY_EDGE + 1.6 {
-            tint(EDGE_PAINT, grain)
-        } else if rail {
-            tint(RAIL, grain)
-        } else if seam {
-            tint(CONCRETE, grain - 9)
-        } else {
-            tint(CONCRETE, grain + ((noise(wx, wy, 30.0, 5) - 0.5) * 12.0) as i32)
-        };
+    let out = out_from_wall(plan, world, QUAY_FACE + QUAY_SHADOW);
+    if let Some(d) = out
+        && d <= QUAY_FACE
+    {
+        // The quay wall's face, wet stone with streaks.
+        let streak = (hash(wx as i32, wy as i32 / 16, 13) - 0.5) * 14.0;
+        return tint(FACE, grain + streak as i32 - (d * 2.0) as i32);
     }
-    if shows_water(world) {
-        let inside = (-EDGE..=city_size() + EDGE).contains(&wx);
-        if inside && wy > QUAY_EDGE - QUAY_FACE {
-            // The quay wall's face, wet stone with streaks.
-            let streak = (hash(wx as i32, 0, 13) - 0.5) * 14.0;
-            return tint(FACE, grain + streak as i32 - ((QUAY_EDGE - wy) * 2.0) as i32);
-        }
-        // Long ripples, flattened along the screen, darker in the quay's shadow.
-        let swell = noise(col as f32 / 7.0, row as f32, 4.0, 21) * 0.65 + noise(wx, wy, 60.0, 22) * 0.35;
-        let shadow = if inside { (1.0 - (QUAY_EDGE - QUAY_FACE - wy) / 10.0).clamp(0.0, 1.0) } else { 0.0 };
-        let base = if swell > 0.74 {
-            if hash(col as i32, row as i32, 23) > 0.7 { GLINT } else { SWELL }
-        } else if swell > 0.6 {
-            SWELL
-        } else {
-            DEEP
-        };
-        return tint(base, grain / 2 - (shadow * 6.0) as i32);
+    // Long ripples, flattened along the screen, darker in the quay's shadow.
+    let swell = noise(col as f32 / 7.0, row as f32, 4.0, 21) * 0.65 + noise(wx, wy, 60.0, 22) * 0.35;
+    let shadow = out.map_or(0.0, |d| (1.0 - (d - QUAY_FACE) / QUAY_SHADOW).clamp(0.0, 1.0));
+    let base = if swell > 0.74 {
+        if hash(col as i32, row as i32, 23) > 0.7 { GLINT } else { SWELL }
+    } else if swell > 0.6 {
+        SWELL
+    } else {
+        DEEP
+    };
+    tint(base, grain / 2 - (shadow * 6.0) as i32)
+}
+
+/// A quay between a shore road and the water: concrete slabs with a painted
+/// edge over the water, and crane rails along the harbour's quays.
+fn quay_pixel(plan: &IslandPlan, world: Vec2, grain: i32) -> Rgba {
+    const CONCRETE: [u8; 3] = [62, 64, 72];
+    const RAIL: [u8; 3] = [34, 36, 44];
+    const EDGE_PAINT: [u8; 3] = [168, 138, 56];
+    let (wx, wy) = (world.x, world.y);
+    if Dir::ALL.iter().any(|d| plan.is_water(world + d.vec() * 1.6)) {
+        return tint(EDGE_PAINT, grain);
     }
-    if wy <= FAR_BANK && wy > FAR_BANK - 3.0 {
-        return tint(EDGE_PAINT, grain - 40);
+    // In the harbour, the cranes' rails run the length of the quay, 9 and 33 in from the edge.
+    let rail = plan.is_harbour(block_of(world)) && {
+        let edge = |c: f32| SHORE - (c - nearest_line(c) as f32 * BLOCK).abs();
+        let on = |e: f32| (e - 9.0).abs() < 0.8 || (e - 33.0).abs() < 0.8;
+        let (ex, ey) = (edge(wx), edge(wy));
+        (ey > 0.0 && ey < QUAY && on(ey)) || (ex > 0.0 && ex < QUAY && on(ex))
+    };
+    let seam = wx.rem_euclid(14.0) < 0.8 || wy.rem_euclid(12.0) < 0.8;
+    if rail {
+        tint(RAIL, grain)
+    } else if seam {
+        tint(CONCRETE, grain - 9)
+    } else {
+        tint(CONCRETE, grain + ((noise(wx, wy, 30.0, 5) - 0.5) * 12.0) as i32)
     }
-    if wy <= FAR_BANK {
-        return tint(BANK, grain + ((noise(wx, wy, 24.0, 6) - 0.5) * 8.0) as i32);
+}
+
+/// A tile of the ground: columns `cols` and rows `rows` (counted from the
+/// top) of the ground grid. Returns the canvas and the screen position of its
+/// bottom-left corner.
+pub fn ground_tile(grid: &GroundGrid, plan: &IslandPlan, cols: Range<usize>, rows: Range<usize>) -> (Canvas, Vec2) {
+    let (w, h) = (cols.len(), rows.len());
+    let mut px = Vec::with_capacity(w * h);
+    for row in rows.clone() {
+        px.extend(cols.clone().map(|col| ground_pixel(grid, plan, col, row)));
     }
-    tint(VOID, grain)
+    let corner = grid.min + Vec2::new(cols.start as f32, (grid.h - rows.end) as f32);
+    (Canvas { w, h, px }, corner)
 }
 
 /// Standing water on the roads: puddles are where this passes `PUDDLE_LEVEL`.
@@ -248,31 +286,26 @@ fn puddle(wx: f32, wy: f32) -> f32 {
     noise(wx, wy, 26.0, 11) * 0.7 + noise(wx, wy, 9.0, 12) * 0.3
 }
 
-/// How well the ground at a world point mirrors things: puddles fully, the
-/// wet road and sidewalks partly, the ground inside blocks not at all.
-pub fn wetness(world: Vec2) -> f32 {
-    if shows_water(world) {
-        // The quay wall's face is stone, not water.
-        let face = (-EDGE..=city_size() + EDGE).contains(&world.x) && world.y > QUAY_EDGE - QUAY_FACE;
-        return if face { 0.0 } else { 1.0 };
+/// How well the ground at a world point mirrors things: the water and
+/// puddles fully, the wet road partly, sidewalks and quays a little, the
+/// ground inside blocks, quay wall faces and railings not at all.
+pub fn wetness(plan: &IslandPlan, world: Vec2) -> f32 {
+    if plan.road_at(world).is_some() {
+        return if puddle(world.x, world.y) > PUDDLE_LEVEL { 1.0 } else { 0.45 };
     }
-    if on_quay(world) {
-        return 0.25;
+    if plan.shows_water(world) {
+        // A quay wall's face is stone, not water.
+        return if out_from_wall(plan, world, QUAY_FACE).is_some() { 0.0 } else { 1.0 };
     }
-    let size = city_size();
-    let inside = |c: f32| (-ROAD_HALF..=size + ROAD_HALF).contains(&c);
-    if !inside(world.x) || !inside(world.y) {
+    if plan.on_rail(world) {
         return 0.0;
+    }
+    if !plan.is_land(block_of(world)) {
+        return 0.25;
     }
     let lx = (world.x - nearest_line(world.x) as f32 * BLOCK).abs();
     let ly = (world.y - nearest_line(world.y) as f32 * BLOCK).abs();
-    if lx <= ROAD_HALF || ly <= ROAD_HALF {
-        if puddle(world.x, world.y) > PUDDLE_LEVEL { 1.0 } else { 0.45 }
-    } else if lx <= ROAD_HALF + SIDEWALK || ly <= ROAD_HALF + SIDEWALK {
-        0.25
-    } else {
-        0.0
-    }
+    if lx <= ROAD_HALF + SIDEWALK || ly <= ROAD_HALF + SIDEWALK { 0.25 } else { 0.0 }
 }
 
 /// Turns a stack drawn by `rasterize_reflection` into its image on the wet
@@ -548,28 +581,37 @@ pub fn drop_marker(half: f32) -> Canvas {
 mod tests {
     use super::*;
 
+    fn plan() -> &'static IslandPlan {
+        &crate::city::test_island().plan
+    }
+
+    /// A land block in the middle of the island (all eight around it land too).
+    fn inland_block() -> bevy::math::IVec2 {
+        let plan = plan();
+        plan.land_blocks().find(|&b| (-1..=1).all(|y| (-1..=1).all(|x| plan.is_land(b + bevy::math::IVec2::new(x, y))))).unwrap()
+    }
+
     fn road_point(puddled: bool) -> Vec2 {
-        let mut x = 0.0;
-        loop {
-            let p = Vec2::new(BLOCK + x, BLOCK * 0.5);
-            let p = Vec2::new(nearest_line(p.x) as f32 * BLOCK, p.y + x);
-            if (puddle(p.x, p.y) > PUDDLE_LEVEL) == puddled {
-                return p;
-            }
-            x += 1.0;
-        }
+        let corner = inland_block().as_vec2() * BLOCK;
+        (0..2000)
+            .map(|k| corner + Vec2::new(0.0, BLOCK * 0.4 + k as f32 * 0.37))
+            .find(|p| (puddle(p.x, p.y) > PUDDLE_LEVEL) == puddled)
+            .unwrap()
     }
 
     #[test]
     fn puddles_mirror_best_and_blocks_not_at_all() {
+        let plan = plan();
         let (puddle_at, road_at) = (road_point(true), road_point(false));
-        let sidewalk = Vec2::new(BLOCK + ROAD_HALF + SIDEWALK * 0.5, BLOCK * 0.5);
-        let block = Vec2::new(BLOCK * 0.5, BLOCK * 0.5);
-        assert!(wetness(puddle_at) > wetness(road_at));
-        assert!(wetness(road_at) > wetness(sidewalk));
-        assert!(wetness(sidewalk) > 0.0);
-        assert_eq!(wetness(block), 0.0);
-        assert_eq!(wetness(Vec2::splat(-500.0)), 0.0);
+        let corner = inland_block().as_vec2() * BLOCK;
+        let sidewalk = corner + Vec2::new(ROAD_HALF + SIDEWALK * 0.5, BLOCK * 0.5);
+        let block = corner + Vec2::splat(BLOCK * 0.5);
+        assert!(plan.on_road(puddle_at) && plan.on_road(road_at));
+        assert!(wetness(plan, puddle_at) > wetness(plan, road_at));
+        assert!(wetness(plan, road_at) > wetness(plan, sidewalk));
+        assert!(wetness(plan, sidewalk) > 0.0);
+        assert_eq!(wetness(plan, block), 0.0);
+        assert_eq!(wetness(plan, Vec2::splat(-500.0)), 1.0, "the open sea off the map");
     }
 
     #[test]
@@ -635,42 +677,91 @@ mod tests {
         assert!(shadow.w > shadow.h);
     }
 
+    fn pixel(grid: &GroundGrid, world: Vec2) -> Rgba {
+        let s = to_screen(world) - grid.min;
+        ground_pixel(grid, plan(), s.x as usize, grid.h - 1 - s.y as usize)
+    }
+
+    fn light(p: Rgba) -> u32 {
+        p[0] as u32 + p[1] as u32 + p[2] as u32
+    }
+
     #[test]
-    fn ground_covers_the_city_with_margin() {
-        let grid = GroundGrid::new();
-        // Each city corner, plus margin, and the far bank of the Cut land inside the grid.
-        let area = ground_area();
+    fn ground_covers_the_island_with_margin() {
+        let plan = plan();
+        let grid = GroundGrid::new(ground_area(plan));
+        // Each corner of the map, plus margin, lands inside the grid.
+        let area = ground_area(plan);
         let span = area.width() + area.height();
         assert!((grid.w as f32 - span * std::f32::consts::FRAC_1_SQRT_2 * PPU).abs() <= 2.0);
-        let far = Vec2::new(city_size() / 2.0, FAR_BANK - 20.0);
-        for c in [Vec2::ZERO, Vec2::splat(city_size()), Vec2::new(0.0, city_size()), Vec2::new(city_size(), 0.0), far] {
+        let size = plan.world_size();
+        for c in [Vec2::ZERO, size, Vec2::new(0.0, size.y), Vec2::new(size.x, 0.0)] {
             let s = to_screen(c) - grid.min;
             assert!(s.x >= 0.0 && s.y >= 0.0 && s.x < grid.w as f32 && s.y < grid.h as f32, "{c} outside");
         }
-        // The water is darker and bluer than the quay next to it.
-        let pixel = |world: Vec2| {
-            let s = to_screen(world) - grid.min;
-            ground_pixel(&grid, s.x as usize, grid.h - 1 - s.y as usize)
-        };
-        let (water, quay) = (pixel(Vec2::new(600.0, QUAY_EDGE - 60.0)), pixel(Vec2::new(600.0, QUAY_EDGE + 20.0)));
-        let light = |p: Rgba| p[0] as u32 + p[1] as u32 + p[2] as u32;
-        assert!(light(water) < light(quay), "{water:?} vs {quay:?}");
-        assert!(water[2] > water[0], "water is blue: {water:?}");
+        // The pixel's world point round-trips.
+        let p = Vec2::new(1234.5, 2345.5);
+        let s = to_screen(p) - grid.min;
+        assert!(grid.world(s.x as usize, grid.h - 1 - s.y as usize).distance(p) < 1.5);
+    }
+
+    #[test]
+    fn every_shore_shows_quay_then_water_and_the_faces_the_camera_sees() {
+        let plan = plan();
+        let grid = GroundGrid::new(ground_area(plan));
+        for toward in Dir::ALL {
+            let edges = plan.quay_edges(toward);
+            assert!(!edges.is_empty(), "no quay facing {toward:?}");
+            for &edge in edges.iter().take(6) {
+                let out = toward.vec();
+                // The water is darker and bluer than the quay next to it (glints aside).
+                let quay = pixel(&grid, edge - out * 20.0);
+                let water = (0..5).map(|k| pixel(&grid, edge + out * 30.0 + out.perp() * (k as f32 * 3.0))).min_by_key(|p| light(*p)).unwrap();
+                assert!(light(water) < light(quay), "{toward:?} at {edge}: {water:?} vs {quay:?}");
+                assert!(water[2] > water[0], "water is blue: {water:?}");
+                assert_eq!(wetness(plan, edge + out * 30.0), 1.0, "rain rings the water and lights mirror in it");
+                assert_eq!(wetness(plan, edge - out * 20.0), 0.25, "the quay");
+                // Just past the edge: the wall's face where the camera sees it (water south or east), else water.
+                let seen = matches!(toward, Dir::South | Dir::East);
+                assert_eq!(wetness(plan, edge + out * 1.5), if seen { 0.0 } else { 1.0 }, "{toward:?} face at {edge}");
+            }
+        }
+    }
+
+    #[test]
+    fn bridges_show_a_deck_between_railings_over_the_water() {
+        let plan = plan();
+        let grid = GroundGrid::new(ground_area(plan));
+        for bridge in &plan.bridges {
+            let deck = bridge.deck();
+            let mid = deck.center();
+            assert_eq!(plan.road_at(mid), Some(RoadKind::Bridge));
+            let [rail, _] = bridge.rails();
+            assert!(plan.on_rail(rail.center()));
+            let (deck_px, rail_px) = (pixel(&grid, mid + Vec2::splat(9.0)), pixel(&grid, rail.center()));
+            assert!(light(rail_px) > light(deck_px), "railings are pale: {rail_px:?} vs {deck_px:?}");
+            assert_eq!(wetness(plan, rail.center()), 0.0);
+            assert!(wetness(plan, mid) >= 0.45);
+            let outside = rail.center() + (rail.center() - mid).normalize() * 30.0;
+            assert!(plan.is_water(outside) && wetness(plan, outside) == 1.0, "water beside the bridge at {outside}");
+        }
     }
 
     #[test]
     fn ground_tiles_meet_without_seams() {
-        let grid = GroundGrid::new();
-        // A 3 x 2 window over roads, sidewalks, the quay and the Cut, drawn as one
+        let plan = plan();
+        let grid = GroundGrid::new(ground_area(plan));
+        // A 3 x 2 window over roads, sidewalks, a quay and the water, drawn as one
         // tile and as six: every pixel and every corner agrees.
-        let s = to_screen(Vec2::new(3.0 * BLOCK, QUAY_EDGE)) - grid.min;
+        let edge = plan.quay_edges(Dir::South)[0];
+        let s = to_screen(edge) - grid.min;
         let (c0, r0) = (s.x as usize - 150, grid.h - s.y as usize - 100);
         let (tw, th) = (100, 90);
-        let (whole, whole_corner) = ground_tile(&grid, c0..c0 + 3 * tw, r0..r0 + 2 * th);
+        let (whole, whole_corner) = ground_tile(&grid, plan, c0..c0 + 3 * tw, r0..r0 + 2 * th);
         let mut kinds = std::collections::HashSet::new();
         for i in 0..3 {
             for j in 0..2 {
-                let (tile, corner) = ground_tile(&grid, c0 + i * tw..c0 + (i + 1) * tw, r0 + j * th..r0 + (j + 1) * th);
+                let (tile, corner) = ground_tile(&grid, plan, c0 + i * tw..c0 + (i + 1) * tw, r0 + j * th..r0 + (j + 1) * th);
                 assert_eq!((tile.w, tile.h), (tw, th));
                 // Rows count from the top, corners from the bottom.
                 assert_eq!(corner, whole_corner + Vec2::new((i * tw) as f32, ((1 - j) * th) as f32), "tile {i},{j}");
@@ -685,18 +776,9 @@ mod tests {
         }
         assert!(kinds.len() > 20, "the window should cross several kinds of ground");
         // A one-pixel tile is that pixel, one row below the window's top.
-        let (one, corner) = ground_tile(&grid, c0..c0 + 1, r0..r0 + 1);
+        let (one, corner) = ground_tile(&grid, plan, c0..c0 + 1, r0..r0 + 1);
         assert_eq!(one.px[0], whole.px[0]);
         assert_eq!(corner, whole_corner + Vec2::new(0.0, (2 * th - 1) as f32));
-    }
-
-    #[test]
-    fn the_cut_mirrors_fully_and_the_quay_like_a_sidewalk() {
-        let water = Vec2::new(500.0, QUAY_EDGE - 40.0);
-        assert_eq!(wetness(water), 1.0, "rain rings the water and lights mirror in it");
-        assert_eq!(wetness(Vec2::new(500.0, QUAY_EDGE + 20.0)), 0.25);
-        assert_eq!(wetness(Vec2::new(500.0, QUAY_EDGE - 1.0)), 0.0, "the quay wall's face");
-        assert_eq!(wetness(Vec2::new(500.0, FAR_BANK - 10.0)), 0.0);
     }
 
     #[test]

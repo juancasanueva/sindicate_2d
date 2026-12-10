@@ -33,6 +33,7 @@ use bevy::sprite::Anchor;
 use bevy::tasks::futures::check_ready;
 use bevy::tasks::{AsyncComputeTaskPool, ComputeTaskPool, Task, TaskPool};
 
+use super::island::IslandPlan;
 use super::layout::{CityLayout, Dir, LampSpot, PropKind, PropSpot, SignalSpot};
 use super::{Beacon, Building, City, FACING_SOUTH, Piece, Signal, mirrored, reflection, voxel_screen};
 use crate::art::models;
@@ -172,6 +173,8 @@ pub enum Kind {
 
 /// Everything a chunk bake needs, shared with the worker threads.
 pub struct StreamData {
+    /// The island's plan: what the ground shows, and what mirrors.
+    pub plan: IslandPlan,
     pub ground: GroundGrid,
     pub grid: ChunkGrid,
     pub pieces: Vec<Piece>,
@@ -189,8 +192,8 @@ pub struct StreamData {
 }
 
 impl StreamData {
-    pub fn new(layout: &CityLayout) -> Self {
-        let ground = GroundGrid::new();
+    pub fn new(layout: &CityLayout, plan: &IslandPlan) -> Self {
+        let ground = GroundGrid::new(textures::ground_area(plan));
         let grid = ChunkGrid::over(&ground);
         // Barges and palms draw from their own seeded sequences, in this order.
         let mut barge_rng = Rng::new(5);
@@ -208,6 +211,7 @@ impl StreamData {
         }
         variants.push((PropKind::Bollard, models::bollard().to_slice_sheet(), FACING_SOUTH));
         variants.push((PropKind::Crates, models::crates().to_slice_sheet(), FACING_SOUTH));
+        variants.push((PropKind::Urn, models::urn().to_slice_sheet(), FACING_SOUTH));
         let prop_variant = layout
             .props
             .iter()
@@ -217,6 +221,7 @@ impl StreamData {
             })
             .collect();
         let mut data = Self {
+            plan: plan.clone(),
             ground,
             grid,
             pieces: Piece::all(layout),
@@ -267,7 +272,7 @@ impl StreamData {
         if cols.is_empty() || bottom >= top {
             return None;
         }
-        Some(textures::ground_tile(&self.ground, cols, self.ground.h - top..self.ground.h - bottom))
+        Some(textures::ground_tile(&self.ground, &self.plan, cols, self.ground.h - top..self.ground.h - bottom))
     }
 
     fn work(&self, id: ChunkId) -> Vec<Work> {
@@ -292,19 +297,19 @@ impl StreamData {
                 let sheet = model.to_slice_sheet();
                 let center = piece.art_rect().center();
                 let lights = lights.into_iter().map(|v| voxel_screen(center, (model.w, model.d), v)).collect();
-                Done::Piece(PieceBake { index, stack: draw_static(&sheet, FACING_SOUTH), mirror: mirrored(&sheet, FACING_SOUTH, center), lights })
+                Done::Piece(PieceBake { index, stack: draw_static(&sheet, FACING_SOUTH), mirror: mirrored(&self.plan, &sheet, FACING_SOUTH, center), lights })
             }
             Work::Barge(i) => {
                 let (sheet, pos) = (&self.barge_sheets[i], self.barges[i]);
-                Done::Barge(i, draw_static(sheet, 0.0), mirrored(sheet, 0.0, pos))
+                Done::Barge(i, draw_static(sheet, 0.0), mirrored(&self.plan, sheet, 0.0, pos))
             }
             Work::Lamp(i) => {
                 let spot = &self.lamps[i];
-                Done::Lamp(i, mirrored(&self.lamp, spot.facing.vec().to_angle(), spot.pos))
+                Done::Lamp(i, mirrored(&self.plan, &self.lamp, spot.facing.vec().to_angle(), spot.pos))
             }
             Work::Prop(i) => {
                 let (_, sheet, heading) = &self.variants[self.prop_variant[i]];
-                Done::Prop(i, mirrored(sheet, *heading, self.props[i].pos))
+                Done::Prop(i, mirrored(&self.plan, sheet, *heading, self.props[i].pos))
             }
         }
     }
@@ -471,7 +476,7 @@ impl Streamer {
 
 pub fn setup_streaming(mut commands: Commands, mut images: ResMut<Assets<Image>>, city: Res<City>) {
     let start = Instant::now();
-    let data = StreamData::new(&city.0);
+    let data = StreamData::new(&city.0, city.plan());
     let lamps = [Dir::North, Dir::West, Dir::South, Dir::East].map(|d| (d, bake(&mut images, &data.lamp, d.vec().to_angle()))).into();
     let props = data.variants.iter().map(|(_, sheet, heading)| bake(&mut images, sheet, *heading)).collect();
     commands.insert_resource(CityArt {
@@ -632,7 +637,7 @@ fn spawn_chunk(commands: &mut Commands, images: &mut Assets<Image>, art: &CityAr
             out.push(beacon);
         }
     }
-    // Barges moored out in the Cut, mirrored in the water.
+    // Barges moored out in the harbour basin, mirrored in the water.
     for (i, stack, mirror) in bake.barges {
         let pos = data.barges[i];
         out.push(commands.spawn(reflection(images, &mirror, pos)).id());
@@ -665,19 +670,23 @@ fn spawn_chunk(commands: &mut Commands, images: &mut Assets<Image>, art: &CityAr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::city::CITY_SEED;
     use crate::stacking::raster::{Fit, stack_frame};
     use crate::stacking::render::stack_params;
     use std::collections::HashSet;
 
     fn data() -> StreamData {
-        StreamData::new(&CityLayout::generate(CITY_SEED))
+        let island = crate::city::test_island();
+        StreamData::new(&island.city, &island.plan)
+    }
+
+    fn grid() -> ChunkGrid {
+        ChunkGrid::over(&GroundGrid::new(textures::ground_area(&crate::city::test_island().plan)))
     }
 
     #[test]
     fn a_point_belongs_to_the_chunk_it_is_drawn_in() {
-        let grid = ChunkGrid::over(&GroundGrid::new());
-        for world in [Vec2::ZERO, Vec2::new(700.0, 900.0), Vec2::new(1500.0, -200.0), Vec2::splat(1584.0)] {
+        let grid = grid();
+        for world in [Vec2::ZERO, Vec2::new(700.0, 900.0), Vec2::new(1500.0, -100.0), Vec2::splat(1584.0)] {
             let id = grid.of(world);
             assert!(grid.contains(id), "{world} off the grid");
             let screen = projection::to_screen(world);
@@ -692,7 +701,7 @@ mod tests {
 
     #[test]
     fn the_view_needs_what_overlaps_it_grown_by_the_cover() {
-        let grid = ChunkGrid::over(&GroundGrid::new());
+        let grid = grid();
         let center = grid.origin + Vec2::new(10.5, 6.5) * CHUNK;
         let view = Rect::from_center_size(center, Vec2::new(640.0, 360.0));
         let p = plan(&grid, view, 1, []);
@@ -715,7 +724,7 @@ mod tests {
 
     #[test]
     fn loaded_chunks_stay_until_the_view_is_well_past_them() {
-        let grid = ChunkGrid::over(&GroundGrid::new());
+        let grid = grid();
         let start = grid.origin + Vec2::new(10.5, 6.5) * CHUNK;
         let view_at = |x: f32| Rect::from_center_size(start + Vec2::new(x, 0.0), Vec2::new(640.0, 360.0));
         let held = plan(&grid, view_at(0.0), 1, []).wanted;
@@ -736,7 +745,7 @@ mod tests {
 
     #[test]
     fn a_needed_chunk_is_never_dropped() {
-        let grid = ChunkGrid::over(&GroundGrid::new());
+        let grid = grid();
         let all = grid.within(Rect::from_corners(grid.origin, grid.origin + grid.count.as_vec2() * CHUNK));
         for (cx, cy) in [(3.0, 2.0), (10.5, 6.5), (0.2, 0.2), (grid.count.x as f32 - 0.5, grid.count.y as f32 - 0.5)] {
             for size in [Vec2::new(1280.0, 720.0), Vec2::new(640.0, 1010.0)] {
@@ -762,7 +771,7 @@ mod tests {
                 }
             }
         }
-        let layout = CityLayout::generate(CITY_SEED);
+        let layout = &crate::city::test_island().city;
         let total = layout.buildings.len() + 1 + layout.landmarks.len() + layout.barges.len() + layout.lamps.len() + layout.props.len() + layout.signals.len();
         assert_eq!(seen.len(), total, "every building, landmark, barge, lamp, prop and signal");
         assert!(seen.values().all(|&n| n == 1));
@@ -821,7 +830,7 @@ mod tests {
     fn the_cover_holds_at_max_zoom_out_in_the_default_window() {
         // At zoom 1 the view is the window; a building just below it still
         // reaches up into it, so its chunk is needed.
-        let grid = ChunkGrid::over(&GroundGrid::new());
+        let grid = grid();
         let view = Rect::from_center_size(grid.origin + Vec2::new(11.0, 7.0) * CHUNK, Vec2::new(1280.0, 720.0));
         let needed: HashSet<ChunkId> = plan(&grid, view, 1, []).needed.into_iter().collect();
         let tallest_reach = COVER.y - 1.0;
@@ -857,7 +866,7 @@ mod tests {
 
     #[test]
     fn one_zoom_step_out_needs_nothing_outside_what_was_wanted() {
-        let grid = ChunkGrid::over(&GroundGrid::new());
+        let grid = grid();
         for window in [Vec2::new(1280.0, 720.0), Vec2::new(1920.0, 1080.0)] {
             for (cx, cy) in [(10.5, 6.5), (10.0, 6.0), (3.0, 2.99), (7.01, 4.0), (5.5, 5.0)] {
                 let center = grid.origin + Vec2::new(cx, cy) * CHUNK;

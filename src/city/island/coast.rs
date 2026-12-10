@@ -6,7 +6,7 @@
 
 use bevy::math::{IVec2, Vec2};
 
-use super::{Blocks, Bridge, ISLAND_BLOCKS, ISLET, IslandPlan, MARGIN, Quarter, STRAIT};
+use super::{Blocks, Bridge, ISLAND_BLOCKS, ISLET, IslandPlan, MARGIN, STRAIT};
 use crate::city::layout::District;
 
 /// The coast of the island: land and water by block, the harbour, the islet and its bridges.
@@ -245,7 +245,7 @@ impl Coast {
 /// docks around the harbour, Glasshill's towers at the island's heart, Kettle
 /// Row to the west and Lantern Mile to the east of it. Water blocks take the
 /// quarter of the nearest land block.
-pub fn quarters(plan: &IslandPlan, seed: u64) -> Vec<Quarter> {
+pub fn quarters(plan: &IslandPlan, seed: u64) -> Vec<District> {
     let land: Vec<IVec2> = plan.land_blocks().collect();
     let mainland: Vec<IVec2> = land.iter().copied().filter(|&b| !plan.islet.contains(b)).collect();
     let centre = mainland.iter().map(|b| b.as_vec2() + 0.5).sum::<Vec2>() / mainland.len() as f32;
@@ -261,21 +261,21 @@ pub fn quarters(plan: &IslandPlan, seed: u64) -> Vec<Quarter> {
 
     let of_land = |b: IVec2| {
         if plan.islet.contains(b) {
-            Quarter::Saltgarden
+            District::Saltgarden
         } else if near_harbour(b) {
-            Quarter::City(District::Cutwater)
+            District::Cutwater
         } else if core.contains(&b) {
-            Quarter::City(District::Glasshill)
+            District::Glasshill
         } else {
             // West of a wavering north-south line through the centre: Kettle Row.
             let wobble = (fbm(seed ^ 0x6B65_7474_6C65, Vec2::new(0.0, b.y as f32 / 5.0)) - 0.5) * 6.0;
-            if (b.x as f32 + 0.5) < centre.x + wobble { Quarter::City(District::KettleRow) } else { Quarter::City(District::LanternMile) }
+            if (b.x as f32 + 0.5) < centre.x + wobble { District::KettleRow } else { District::LanternMile }
         }
     };
-    let mut own: Vec<(IVec2, Quarter)> = land.iter().map(|&b| (b, of_land(b))).collect();
+    let mut own: Vec<(IVec2, District)> = land.iter().map(|&b| (b, of_land(b))).collect();
     // A Kettle Row or Lantern Mile block cut off from the rest of its district
     // joins the quarter it touches most.
-    let (kettle, lantern) = (Quarter::City(District::KettleRow), Quarter::City(District::LanternMile));
+    let (kettle, lantern) = (District::KettleRow, District::LanternMile);
     for _ in 0..8 {
         let mut changed = false;
         for q in [kettle, lantern] {
@@ -287,8 +287,8 @@ pub fn quarters(plan: &IslandPlan, seed: u64) -> Vec<Quarter> {
                 if *o != q || main.contains(b) {
                     continue;
                 }
-                let around: Vec<Quarter> = N4.iter().filter_map(|&d| at(*b + d)).filter(|&n| n != q && n != Quarter::Saltgarden).collect();
-                if let Some(&most) = around.iter().max_by_key(|&&n| (around.iter().filter(|&&m| m == n).count(), Quarter::ALL.iter().position(|&a| a == n)))
+                let around: Vec<District> = N4.iter().filter_map(|&d| at(*b + d)).filter(|&n| n != q && n != District::Saltgarden).collect();
+                if let Some(&most) = around.iter().max_by_key(|&&n| (around.iter().filter(|&&m| m == n).count(), District::ALL.iter().position(|&a| a == n)))
                 {
                     *o = most;
                     changed = true;

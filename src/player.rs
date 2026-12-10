@@ -1,6 +1,6 @@
 //! The player on foot: walking, getting in and out of cars, swimming back to
-//! the quay after a car goes into the Cut, and the people who run when you
-//! take theirs.
+//! the nearest quay after a car goes into the water, and the people who run
+//! when you take theirs.
 
 use std::sync::Arc;
 
@@ -8,7 +8,8 @@ use bevy::prelude::*;
 
 use crate::art::models::{self, Look, PERSON_POSES, SWIM_FRAME, palette};
 use crate::util::rng::Rng;
-use crate::city::layout::{EDGE, QUAY_EDGE, city_size, crane_rects, is_water};
+use crate::city::island::IslandPlan;
+use crate::city::walls::WallIndex;
 use crate::city::{City, FootWalls};
 use crate::crime::{LastSeen, Offense, Theft, theft_heat};
 use crate::game::{GameRng, GameSet, dt};
@@ -56,22 +57,22 @@ pub struct Swimming;
 /// Swimming speed, world units per second.
 pub const SWIM: f32 = 24.0;
 
-/// Where a swimmer at `p` climbs out: straight up onto the quay, past the
-/// bollards and lamps, inside the city walls and beside any crane.
-pub fn climb_out_spot(p: Vec2) -> Vec2 {
-    let mut x = p.x.clamp(-EDGE + 6.0, city_size() + EDGE - 6.0);
-    for crane in crane_rects() {
-        if (crane.min.x - 6.0..=crane.max.x + 6.0).contains(&x) {
-            x = if x < crane.center().x { crane.min.x - 6.0 } else { crane.max.x + 6.0 };
-        }
-    }
-    Vec2::new(x, QUAY_EDGE + 12.0)
+/// True if someone standing at `p` touches none of `walls`.
+pub fn clear_of(walls: &WallIndex, p: Vec2, radius: f32) -> bool {
+    walls.around(p, radius).iter().all(|w| circle_vs_rect(p, radius, *w).is_none())
+}
+
+/// Where a swimmer at `p` climbs out: the nearest point of any quay (the
+/// coast all round, the harbour basin, the islet), in from its edge, clear
+/// of bollards, lamps and cranes (`walls`, the walls on foot).
+pub fn climb_out_spot(plan: &IslandPlan, walls: &WallIndex, p: Vec2) -> Vec2 {
+    plan.climb_out(p, |q| clear_of(walls, q, RADIUS + 3.0))
 }
 
 /// One stroke of `dt` seconds towards the quay: the new position, and
 /// whether the swimmer is out of the water.
-pub fn swim_step(p: Vec2, dt: f32) -> (Vec2, bool) {
-    let target = climb_out_spot(p);
+pub fn swim_step(plan: &IslandPlan, walls: &WallIndex, p: Vec2, dt: f32) -> (Vec2, bool) {
+    let target = climb_out_spot(plan, walls, p);
     let to = target - p;
     if to.length() <= SWIM * dt { (target, true) } else { (p + to.normalize() * SWIM * dt, false) }
 }
@@ -188,7 +189,7 @@ fn walk(
     mut commands: Commands,
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
-    walls: Res<FootWalls>,
+    (city, walls): (Res<City>, Res<FootWalls>),
     downed: Res<Downed>,
     player: Single<Walker>,
     cars: Query<&Car>,
@@ -197,8 +198,8 @@ fn walk(
     if player.driving.is_some() || downed.0.is_some() || swimming {
         return;
     }
-    // On foot the water's edge is a wall; anyone who ends up in the Cut swims.
-    if is_water(pos.0) {
+    // On foot the water's edge is a wall; anyone who ends up in the water swims.
+    if city.plan().is_water(pos.0) {
         commands.entity(entity).insert(Swimming);
         return;
     }
@@ -216,8 +217,8 @@ fn walk(
     stack.frame = gait.step(moved);
 }
 
-fn push_out<'a>(mut p: Vec2, walls: &[Rect], cars: impl Iterator<Item = &'a Car>) -> Vec2 {
-    for wall in walls {
+fn push_out<'a>(mut p: Vec2, walls: &WallIndex, cars: impl Iterator<Item = &'a Car>) -> Vec2 {
+    for wall in &walls.around(p, RADIUS + 2.0) {
         if let Some((push, _)) = circle_vs_rect(p, RADIUS, *wall) {
             p += push;
         }
@@ -239,6 +240,7 @@ fn push_out<'a>(mut p: Vec2, walls: &[Rect], cars: impl Iterator<Item = &'a Car>
 fn swim(
     mut commands: Commands,
     time: Res<Time>,
+    (city, walls): (Res<City>, Res<FootWalls>),
     downed: Res<Downed>,
     player: Single<Swimmer, (With<Player>, With<Swimming>)>,
 ) {
@@ -246,7 +248,7 @@ fn swim(
         return;
     }
     let (entity, mut pos, mut heading, mut stack) = player.into_inner();
-    let (next, out) = swim_step(pos.0, dt(&time));
+    let (next, out) = swim_step(city.plan(), &walls.0, pos.0, dt(&time));
     if let Some(dir) = (next - pos.0).try_normalize()
         && crate::vehicle::ai::wrap_angle(dir.to_angle() - heading.0).abs() > 0.3
     {
@@ -366,9 +368,9 @@ fn enter_or_exit(
 }
 
 /// Left side of the car if it is free, else the right.
-fn exit_spot(car: &Car, walls: &[Rect]) -> Vec2 {
+fn exit_spot(car: &Car, walls: &WallIndex) -> Vec2 {
     let side = car.state.forward().perp() * 14.0;
-    let free = |p: Vec2| walls.iter().all(|w| circle_vs_rect(p, RADIUS, *w).is_none());
+    let free = |p: Vec2| clear_of(walls, p, RADIUS);
     [car.state.pos + side, car.state.pos - side, car.state.pos + car.state.forward() * 18.0]
         .into_iter()
         .find(|p| free(*p))
@@ -426,22 +428,51 @@ fn flee(
 mod tests {
     use super::*;
 
+    use crate::city::layout::Dir;
+
+    fn foot() -> WallIndex {
+        WallIndex::new(crate::city::test_island().foot_walls())
+    }
+
+    /// A road point by Vera's garage, and a point in the water off a west quay.
+    fn road_point() -> Vec2 {
+        crate::city::test_island().city.garage_drop
+    }
+
+    fn water_point() -> Vec2 {
+        crate::city::test_island().plan.quay_edges(Dir::West)[0] + Vec2::new(-6.0, 0.0)
+    }
+
     #[test]
-    fn a_swimmer_reaches_the_quay_and_climbs_out_clear_of_walls_and_water() {
-        let city = crate::city::layout::CityLayout::generate(crate::city::CITY_SEED);
-        let mut walls = city.walls();
-        walls.push(crate::city::layout::water());
-        // From under each crane's jib, off the city's ends, and in open water.
-        let starts = crane_rects().into_iter().map(|c| Vec2::new(c.center().x, QUAY_EDGE - 30.0)).chain([
-            Vec2::new(-EDGE + 1.0, QUAY_EDGE - 50.0),
-            Vec2::new(city_size() + EDGE - 1.0, QUAY_EDGE - 10.0),
-            Vec2::new(700.0, QUAY_EDGE - 80.0),
-        ]);
+    fn a_swimmer_reaches_the_nearest_quay_anywhere_and_climbs_out_clear_of_walls_and_water() {
+        let island = crate::city::test_island();
+        let plan = &island.plan;
+        let walls = foot();
+        let on_islet = |p: Vec2| plan.islet.world().inflate(crate::city::island::SHORE + 4.0).contains(p);
+        // Off every coast, off the islet, beside each bridge, out in the harbour basin, under each crane's jib.
+        let mut starts: Vec<Vec2> = Vec::new();
+        for toward in Dir::ALL {
+            let edges = plan.quay_edges(toward);
+            starts.extend(edges.iter().step_by(9).map(|e| *e + toward.vec() * 30.0));
+            starts.extend(edges.iter().filter(|e| on_islet(**e)).take(1).map(|e| *e + toward.vec() * 50.0));
+        }
+        for bridge in &plan.bridges {
+            let [rail, _] = bridge.rails();
+            let out = rail.center() - bridge.deck().center();
+            starts.push(rail.center() + out.normalize() * 12.0);
+        }
+        starts.push(plan.basin.world().center());
+        for crane in island.city.landmarks.iter().filter(|l| l.kind == crate::city::layout::LandmarkKind::Crane) {
+            starts.push(Vec2::new(crane.rect.center().x, crane.art_rect().min.y + 10.0));
+        }
+        assert!(starts.len() > 15);
+        assert!(starts.iter().any(|s| plan.islet.world().inflate(crate::city::island::SHORE + 60.0).contains(*s)), "off the islet too");
+        assert!(Dir::ALL.iter().all(|d| !plan.quay_edges(*d).is_empty()), "every way round");
         for start in starts {
-            assert!(is_water(start), "{start}");
+            assert!(plan.is_water(start), "{start}");
             let (mut p, mut t) = (start, 0.0);
             loop {
-                let (next, out) = swim_step(p, 1.0 / 60.0);
+                let (next, out) = swim_step(plan, &walls, p, 1.0 / 60.0);
                 assert!(next.distance(p) <= SWIM / 60.0 + 1e-3, "swims, never jumps");
                 p = next;
                 t += 1.0 / 60.0;
@@ -450,21 +481,25 @@ mod tests {
                 }
                 assert!(t < 12.0, "still swimming from {start} at {p}");
             }
-            assert!(!is_water(p), "climbed out into the water at {p}");
-            assert!(walls.iter().all(|w| circle_vs_rect(p, RADIUS, *w).is_none()), "climbed out into a wall at {p}");
+            assert!(!plan.is_water(p) && plan.on_quay(p), "climbed out off the quay at {p} (from {start})");
+            assert!(walls.all().iter().all(|w| circle_vs_rect(p, RADIUS, *w).is_none()), "climbed out into a wall at {p}");
+            assert!(start.distance(p) < 1.6 * crate::city::layout::BLOCK, "{start} -> {p}: not the nearest quay");
         }
     }
 
     #[test]
-    fn the_waters_edge_is_a_wall_on_foot() {
-        let mut walls = crate::city::layout::CityLayout::generate(crate::city::CITY_SEED).walls();
-        walls.push(crate::city::layout::water());
-        // Walking south off the quay edge stops at it.
-        let mut p = Vec2::new(3.0 * crate::city::layout::BLOCK - 10.0, QUAY_EDGE + 8.0);
-        for _ in 0..120 {
-            p = push_out(p + Vec2::new(0.0, -1.0), &walls, std::iter::empty());
+    fn the_waters_edge_is_a_wall_on_foot_on_every_shore() {
+        let plan = &crate::city::test_island().plan;
+        let walls = foot();
+        for toward in Dir::ALL {
+            let edge = plan.quay_edges(toward)[0];
+            // Walking off the quay edge stops at it.
+            let mut p = edge - toward.vec() * 8.0;
+            for _ in 0..120 {
+                p = push_out(p + toward.vec(), &walls, std::iter::empty());
+            }
+            assert!(!plan.is_water(p) && (p - edge).dot(toward.vec()) <= -RADIUS + 0.01, "{toward:?}: walked into the water at {p}");
         }
-        assert!(!is_water(p) && p.y >= QUAY_EDGE + RADIUS - 0.01, "walked into the Cut at {p}");
     }
 
     #[test]
@@ -489,7 +524,7 @@ mod tests {
         world.init_resource::<Downed>();
         world.init_resource::<Assets<Image>>();
         world.insert_resource(PersonArt { player: vec![], people: vec![], police: vec![], rivals: vec![] });
-        world.insert_resource(FootWalls(crate::city::layout::foot_walls(&crate::city::layout::CityLayout::generate(crate::city::CITY_SEED))));
+        world.insert_resource(FootWalls(foot()));
         world.insert_resource(GameRng(Rng::new(1)));
         world.init_resource::<Toast>();
         world.init_resource::<LastSeen>();
@@ -511,7 +546,7 @@ mod tests {
     fn heat_for_taking(kind: CarKind, police: bool, seen: bool) -> Vec<f32> {
         use bevy::ecs::system::RunSystemOnce;
         use crate::vehicle::physics::{CarSpec, CarState};
-        let at = Vec2::new(3.0 * crate::city::layout::BLOCK - 10.0, 0.0);
+        let at = road_point();
         let (mut world, player, old) = in_car_pressing_e(at, false);
         world.despawn(old);
         world.insert_resource(crate::crime::LastSeen { pos: None, now: seen });
@@ -541,7 +576,7 @@ mod tests {
     fn getting_out_of_a_sinking_car_means_swimming_from_it() {
         use bevy::ecs::system::RunSystemOnce;
         // Just off the quay: the quay is within a door's reach, but it's too late to step onto it.
-        let at = Vec2::new(3.0 * crate::city::layout::BLOCK - 10.0, QUAY_EDGE - 6.0);
+        let at = water_point();
         let (mut world, player, car) = in_car_pressing_e(at, true);
         world.run_system_once(enter_or_exit).unwrap();
         let p = world.entity(player);
@@ -555,7 +590,7 @@ mod tests {
     #[test]
     fn getting_out_of_a_car_on_the_road_still_steps_out_beside_it() {
         use bevy::ecs::system::RunSystemOnce;
-        let at = Vec2::new(3.0 * crate::city::layout::BLOCK - 10.0, 0.0);
+        let at = road_point();
         let (mut world, player, _) = in_car_pressing_e(at, false);
         world.run_system_once(enter_or_exit).unwrap();
         let p = world.entity(player);

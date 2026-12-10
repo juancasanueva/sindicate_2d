@@ -107,7 +107,7 @@ impl Getaway {
 pub fn run(
     mut commands: Commands,
     time: Res<Time>,
-    art: Res<StageArt>,
+    (art, city): (Res<StageArt>, Res<crate::city::City>),
     mut rng: ResMut<GameRng>,
     mut mission: ResMut<Mission>,
     mut heat: ResMut<Heat>,
@@ -124,7 +124,7 @@ pub fn run(
         let stage = if hot {
             Getaway::hot(home)
         } else {
-            let pickup = sidewalk_spot(&mut rng.0, player.0, 300.0..600.0);
+            let pickup = sidewalk_spot(city.plan(), &mut rng.0, player.0, 300.0..600.0);
             spawn_ground_marker(&mut commands, &art.ring, pickup);
             info!("getaway: pickup at {pickup:.0}");
             Getaway::new(pickup, home)

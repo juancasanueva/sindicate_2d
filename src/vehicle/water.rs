@@ -1,7 +1,8 @@
-//! The Cut: a car that goes off the quay sinks. It slows sharply, bobs,
-//! darkens and shrinks under the surface with bubbles, then is gone; whoever
-//! drove it is thrown out and swims for the quay. Splashes, bubbles and
-//! rings on the water.
+//! The water round the island: a car that goes off any quay (the coast, the
+//! harbour basin, the islet) sinks. It slows sharply, bobs, darkens and
+//! shrinks under the surface with bubbles, then is gone; whoever drove it is
+//! thrown out and swims for the nearest quay. Splashes, bubbles and rings on
+//! the water.
 
 use bevy::prelude::*;
 
@@ -9,7 +10,7 @@ use super::damage::Burning;
 use super::{Car, PlayerDriven, PoliceDriver, TrafficDriver};
 use crate::art::textures;
 use crate::audio::{Sfx, Sound};
-use crate::city::layout::is_water;
+use crate::city::City;
 use crate::game::dt;
 use crate::hud::Toast;
 use crate::player::{Player, Swimming};
@@ -26,7 +27,7 @@ pub const WATER_DRAG: f32 = 3.5;
 /// Draw layer of splashes and bubbles: over the water and anything on it.
 const SPRAY_Z: f32 = z::OBJECTS + 15.0;
 
-/// A car going down in the Cut.
+/// A car going down in the water.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct Sinking {
     /// Seconds since it hit the water.
@@ -120,20 +121,21 @@ pub struct Spray {
 pub fn enter_water(
     mut commands: Commands,
     art: Res<WaterArt>,
+    city: Res<City>,
     mut rng: ResMut<CosmeticRng>,
     mut toast: ResMut<Toast>,
     mut sfx: MessageWriter<Sfx>,
     cars: Query<(Entity, &Car, Has<PlayerDriven>), Without<Sinking>>,
 ) {
     for (entity, car, driven) in &cars {
-        if !is_water(car.state.pos) {
+        if !city.plan().is_water(car.state.pos) {
             continue;
         }
         commands.entity(entity).remove::<(TrafficDriver, PoliceDriver, Burning)>().insert(Sinking::default());
         sfx.write(Sfx { sound: Sound::Splash, pos: car.state.pos, loudness: 1.0 });
-        info!("water: car went into the Cut at {:.0}, {:.0} fast{}", car.state.pos, car.state.vel.length(), if driven { ", the player inside" } else { "" });
+        info!("water: car went into the water at {:.0}, {:.0} fast{}", car.state.pos, car.state.vel.length(), if driven { ", the player inside" } else { "" });
         if driven {
-            toast.show("Into the Cut!");
+            toast.show("Into the water!");
         }
         let screen = projection::to_screen(car.state.pos);
         let rng = &mut rng.0;
@@ -273,7 +275,8 @@ pub fn animate_water(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::city::layout::{BLOCK, QUAY_EDGE};
+    use crate::city::island::SHORE;
+    use crate::city::layout::{BLOCK, Dir};
     use crate::game::GameRng;
     use crate::vehicle::physics::{CarInput, CarSpec, CarState, collide_with_walls, step};
 
@@ -335,22 +338,70 @@ mod tests {
     }
 
     #[test]
-    fn a_car_driven_south_off_the_quay_ends_up_in_the_water() {
-        let city = crate::city::layout::CityLayout::generate(crate::city::CITY_SEED);
-        let walls = city.walls();
-        let mut state = CarState::new(Vec2::new(3.0 * BLOCK - 10.0, 0.0), -std::f32::consts::FRAC_PI_2);
-        let dt = 1.0 / 60.0;
-        let mut wet = None;
-        for i in 0..240 {
-            state = step(state, CarInput { throttle: 1.0, ..Default::default() }, &CarSpec::CIVILIAN, dt);
-            assert_eq!(collide_with_walls(&mut state, &walls), 0.0, "hit something at {}", state.pos);
-            if is_water(state.pos) {
-                wet = Some(i);
-                break;
+    fn a_car_driven_off_any_quay_ends_up_in_the_water() {
+        let island = crate::city::test_island();
+        let plan = &island.plan;
+        let walls = crate::city::walls::WallIndex::new(island.walls());
+        let on_islet = |p: Vec2| plan.islet.world().inflate(SHORE + 4.0).contains(p);
+        let mut tried = 0;
+        for toward in Dir::ALL {
+            // Not where a crane stands on the quay.
+            let edges: Vec<Vec2> = plan.quay_edges(toward).into_iter().filter(|e| island.city.landmarks.iter().all(|l| !l.rect.inflate(SHORE).contains(*e))).collect();
+            // Some of every coast, the islet's included.
+            let picks = edges.iter().step_by(5).chain(edges.iter().filter(|e| on_islet(**e)).take(1));
+            for &edge in picks {
+                let out = toward.vec();
+                let along = if toward.is_vertical() { Vec2::X } else { Vec2::Y };
+                // On the shore road, between the lamps and the bollards, floored at the water.
+                let start = edge - out * SHORE - along * 0.08 * BLOCK;
+                let mut state = CarState::new(start, out.to_angle());
+                let dt = 1.0 / 60.0;
+                let mut wet = false;
+                for _ in 0..240 {
+                    state = step(state, CarInput { throttle: 1.0, ..Default::default() }, &CarSpec::CIVILIAN, dt);
+                    let near = walls.around(state.pos, crate::vehicle::physics::WALL_REACH);
+                    assert_eq!(collide_with_walls(&mut state, &near), 0.0, "{toward:?} from {start}: hit something at {}", state.pos);
+                    if plan.is_water(state.pos) {
+                        wet = true;
+                        break;
+                    }
+                }
+                assert!(wet, "{toward:?} from {start}: never reached the water, stopped at {}", state.pos);
+                assert!((state.pos - edge).dot(out) > 0.0, "past the edge");
+                tried += 1;
             }
         }
-        assert!(wet.is_some(), "never reached the water, stopped at {}", state.pos);
-        assert!(state.pos.y < QUAY_EDGE);
+        assert!(tried >= 12, "{tried} shores");
+        assert!(Dir::ALL.iter().any(|&d| plan.quay_edges(d).iter().any(|e| on_islet(*e))), "the islet's quays too");
+    }
+
+    #[test]
+    fn a_bridge_railing_keeps_cars_out_of_the_water() {
+        let island = crate::city::test_island();
+        let plan = &island.plan;
+        let walls = crate::city::walls::WallIndex::new(island.walls());
+        for bridge in &plan.bridges {
+            let deck = bridge.deck();
+            // Swerving hard at a railing, either side, at top speed.
+            for side in [1.0, -1.0] {
+                let across = if bridge.horizontal() { Vec2::Y } else { Vec2::X } * side;
+                let mut state = CarState::new(deck.center(), (across + across.perp()).to_angle());
+                state.vel = Vec2::from_angle(state.heading) * 250.0;
+                let dt = 1.0 / 60.0;
+                for _ in 0..180 {
+                    state = step(state, CarInput { throttle: 1.0, ..Default::default() }, &CarSpec::CIVILIAN, dt);
+                    let near = walls.around(state.pos, crate::vehicle::physics::WALL_REACH);
+                    collide_with_walls(&mut state, &near);
+                    assert!(!plan.is_water(state.pos), "went through the railing at {}", state.pos);
+                    if !deck.contains(state.pos) {
+                        // Only ever off an end of the bridge, never over a side.
+                        let (p, lo, hi) = if bridge.horizontal() { (state.pos.y, deck.min.y, deck.max.y) } else { (state.pos.x, deck.min.x, deck.max.x) };
+                        assert!((lo - 0.5..=hi + 0.5).contains(&p), "over the side at {}", state.pos);
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -368,7 +419,9 @@ mod tests {
         time.advance_by(std::time::Duration::from_millis(100));
         world.insert_resource(time);
         world.spawn((Player { driving: None }, WorldPos(Vec2::ZERO), Visibility::Hidden));
-        let wet = Vec2::new(700.0, QUAY_EDGE - 30.0);
+        let city = crate::city::test_city();
+        let wet = city.plan().quay_edges(Dir::West)[0] + Vec2::new(-30.0, 0.0);
+        world.insert_resource(city);
         let car = |pos| Car { state: CarState::new(pos, 0.0), spec: CarSpec::CIVILIAN, input: CarInput::default(), health: 100.0, kind: super::super::CarKind::Civilian };
         world.spawn(car(wet));
         world.spawn((car(wet + Vec2::X * 40.0), Sinking { t: 0.53, ejected: false }));

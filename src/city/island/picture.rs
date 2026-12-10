@@ -5,18 +5,18 @@
 
 use bevy::math::{Rect, Vec2};
 
-use super::{IslandLayout, Quarter};
+use super::IslandLayout;
 use crate::city::layout::{BuildingKind, District, LandmarkKind};
 
 type Rgb = [u8; 3];
 
-fn tint(q: Quarter) -> Rgb {
+fn tint(q: District) -> Rgb {
     match q {
-        Quarter::City(District::Glasshill) => [80, 130, 220],
-        Quarter::City(District::KettleRow) => [190, 100, 64],
-        Quarter::City(District::LanternMile) => [214, 90, 180],
-        Quarter::City(District::Cutwater) => [70, 160, 150],
-        Quarter::Saltgarden => [120, 180, 80],
+        District::Glasshill => [80, 130, 220],
+        District::KettleRow => [190, 100, 64],
+        District::LanternMile => [214, 90, 180],
+        District::Cutwater => [70, 160, 150],
+        District::Saltgarden => [120, 180, 80],
     }
 }
 
@@ -194,7 +194,7 @@ pub fn save_plan(path: &str, units: f32) -> std::io::Result<String> {
     std::fs::write(path, png(pic.width, pic.height, &pic.rgb))?;
     let plan = &island.plan;
     let land = plan.land_blocks().count();
-    let quarters: Vec<String> = Quarter::ALL.iter().map(|&q| format!("{} {}", q.name(), plan.land_blocks().filter(|&b| plan.quarter(b) == Some(q)).count())).collect();
+    let quarters: Vec<String> = District::ALL.iter().map(|&q| format!("{} {}", q.name(), plan.land_blocks().filter(|&b| plan.quarter(b) == Some(q)).count())).collect();
     let city = &island.city;
     Ok(format!(
         "island plan {}x{} px at {units} units/px -> {path}\n generated in {:.1} ms (seed {})\n map {}x{} blocks, land {land} (islet {}), {} road segments, {} bridges, {} water rects\n quarters: {}\n buildings {}, landmarks {}, lamps {}, props {}, signals {}, parking {}, caches {}, walls {}",

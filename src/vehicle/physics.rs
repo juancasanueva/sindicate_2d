@@ -34,6 +34,9 @@ impl CarState {
 
 pub const AXLE_OFFSET: f32 = 5.0;
 pub const CIRCLE_RADIUS: f32 = 6.5;
+/// How far from a car's center a wall it may touch this frame can be: its
+/// circles, and room for the pushes and a frame's travel.
+pub const WALL_REACH: f32 = AXLE_OFFSET + CIRCLE_RADIUS + 12.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CarInput {

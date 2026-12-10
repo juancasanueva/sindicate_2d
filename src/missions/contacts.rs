@@ -11,7 +11,7 @@ use super::Mission;
 use crate::art::models::{Look, palette};
 use crate::art::textures;
 use crate::city::City;
-use crate::city::layout::{BLOCK, CityLayout, ROAD_HALF, SIDEWALK, nearest_line};
+use crate::city::island::ContactSpots;
 use crate::hud::minimap::MapMarker;
 use crate::player::{Player, TalkTo, Talker, person_frames};
 use crate::projection::{self, z};
@@ -22,25 +22,16 @@ use crate::story::{Contact, Dialogue, Story};
 /// Screen pixels from a contact's feet to their marker.
 const MARKER_LIFT: f32 = 36.0;
 
-/// Where each contact stands: Vera on the sidewalk by her garage door, the
-/// others by the south-east corner of their block, in front of its buildings
-/// so the camera always sees them; stepped west along the sidewalk until
+/// Where each contact stands, as the island placed them: Vera on the
+/// sidewalk by her garage door, Marta and Teo by the south-east corner of
+/// their blocks, in front of its buildings so the camera always sees them,
 /// clear of lamp posts, signals and street furniture.
-pub fn spot(contact: Contact, layout: &CityLayout) -> Vec2 {
-    let inset = ROAD_HALF + SIDEWALK / 2.0;
-    let start = match contact {
-        Contact::Vera => {
-            let drop = layout.garage_drop;
-            Vec2::new(drop.x + 34.0, nearest_line(drop.y) as f32 * BLOCK + inset)
-        }
-        Contact::Marta => Vec2::new(2.0 * BLOCK - inset, 5.0 * BLOCK + inset),
-        Contact::Teo => Vec2::new(7.0 * BLOCK - inset, BLOCK + inset),
-    };
-    let walls = layout.walls();
-    (0..12)
-        .map(|k| start - Vec2::X * (k as f32 * 4.0))
-        .find(|p| walls.iter().all(|w| crate::vehicle::physics::circle_vs_rect(*p, 4.0, *w).is_none()))
-        .unwrap_or(start)
+pub fn spot(contact: Contact, contacts: &ContactSpots) -> Vec2 {
+    match contact {
+        Contact::Vera => contacts.vera,
+        Contact::Marta => contacts.marta,
+        Contact::Teo => contacts.teo,
+    }
 }
 
 pub fn look(contact: Contact) -> Look {
@@ -82,7 +73,7 @@ pub fn spawn_contacts(mut commands: Commands, mut images: ResMut<Assets<Image>>,
         let glow = |k: f32| Color::srgb(r as f32 / 255.0 * k, g as f32 / 255.0 * k, b as f32 / 255.0 * k);
         commands
             .spawn((
-                dynamic_stack(&mut images, art.frames[contact.index()].clone(), spot(contact, &city.0), facing),
+                dynamic_stack(&mut images, art.frames[contact.index()].clone(), spot(contact, city.contacts()), facing),
                 contact,
                 Talker,
                 MapMarker { color: [r, g, b, 255], size: 2, rim: true },
@@ -156,27 +147,29 @@ pub fn idle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::city::layout::on_road;
     use crate::vehicle::physics::circle_vs_rect;
 
     #[test]
-    fn contacts_stand_on_sidewalks_far_apart_and_clear_of_walls() {
-        let layout = CityLayout::generate(crate::city::CITY_SEED);
+    fn contacts_stand_on_island_sidewalks_far_apart_and_clear_of_walls() {
+        let city = crate::city::test_city();
+        let (layout, plan) = (&city.0, city.plan());
         let walls = layout.walls();
-        let spots: Vec<Vec2> = Contact::ALL.iter().map(|&c| spot(c, &layout)).collect();
+        let spots: Vec<Vec2> = Contact::ALL.iter().map(|&c| spot(c, city.contacts())).collect();
+        assert_eq!(spots, city.contacts().all(), "the island's own spots");
         for (i, p) in spots.iter().enumerate() {
-            assert!(!on_road(*p), "{p} on the road");
+            assert!(!plan.on_road(*p), "{p} on the road");
+            assert!(plan.is_land(crate::city::layout::block_of(*p)), "{p} off the land");
             assert!(walls.iter().all(|w| circle_vs_rect(*p, 3.0, *w).is_none()), "{p} inside a wall");
             assert!(layout.landmarks.iter().all(|l| !l.art_rect().inflate(3.0).contains(*p)), "{p} under a landmark");
-            assert!(!crate::city::layout::is_water(*p), "{p} in the water");
+            assert!(!plan.is_water(*p), "{p} in the water");
             for q in &spots[i + 1..] {
                 assert!(p.distance(*q) > 400.0, "{p} and {q} too close");
             }
         }
         // Vera is by her shop, where cars are delivered; each stands in their own district.
         assert!(spots[0].distance(layout.garage_drop) < 60.0);
-        use crate::city::layout::{District, district_at};
-        assert_eq!(spots.iter().map(|p| district_at(*p)).collect::<Vec<_>>(), [District::LanternMile, District::KettleRow, District::Cutwater]);
+        use crate::city::layout::District;
+        assert_eq!(spots.iter().map(|p| plan.quarter_at(*p)).collect::<Vec<_>>(), [District::LanternMile, District::KettleRow, District::Cutwater]);
     }
 
     #[test]

@@ -3,7 +3,9 @@
 
 use bevy::prelude::*;
 
-use crate::city::layout::{BLOCK, GRID, ROAD_HALF};
+use crate::city::City;
+use crate::city::island::IslandPlan;
+use crate::city::layout::{BLOCK, ROAD_HALF};
 use crate::game::{GameRng, GameSet, dt};
 use crate::player::{Fleeing, Gait, Player, PersonArt};
 use crate::stacking::render::{DynamicStack, Heading, WorldPos, dynamic_stack};
@@ -22,12 +24,14 @@ const SPAWN_MIN: f32 = 230.0;
 const SPAWN_REACH: i32 = 3;
 
 /// A block near `center` whose sidewalk a new walker might start on: one
-/// within reach of the center's block, on the grid, every one alike.
-pub fn spawn_block(rng: &mut Rng, center: Vec2) -> IVec2 {
+/// within reach of the center's block, every one alike, if it is land (every
+/// land block is ringed by sidewalks; the water has none).
+pub fn spawn_block(plan: &IslandPlan, rng: &mut Rng, center: Vec2) -> Option<IVec2> {
     let here = (center / BLOCK).floor().as_ivec2();
-    let pick = |rng: &mut Rng, c: i32| rng.range_i32((c - SPAWN_REACH).max(0), (c + SPAWN_REACH).min(GRID - 1));
-    let x = pick(rng, here.x.clamp(0, GRID - 1));
-    IVec2::new(x, pick(rng, here.y.clamp(0, GRID - 1)))
+    let pick = |rng: &mut Rng, c: i32| rng.range_i32(c - SPAWN_REACH, c + SPAWN_REACH);
+    let x = pick(rng, here.x);
+    let block = IVec2::new(x, pick(rng, here.y));
+    plan.is_land(block).then_some(block)
 }
 
 pub struct StreetPlugin;
@@ -127,7 +131,7 @@ fn keep_population(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     mut rng: ResMut<GameRng>,
-    art: Res<PersonArt>,
+    (art, city): (Res<PersonArt>, Res<City>),
     player: Single<&WorldPos, With<Player>>,
     people: Query<(Entity, &WorldPos), With<Pedestrian>>,
     mut first: Local<bool>,
@@ -147,7 +151,7 @@ fn keep_population(
     let rng = &mut rng.0;
     for _ in alive..POPULATION {
         for _attempt in 0..6 {
-            let block = spawn_block(rng, center);
+            let Some(block) = spawn_block(city.plan(), rng, center) else { continue };
             let rect = ring(block);
             let t = rng.range_f32(0.0, 2.0 * (rect.width() + rect.height()));
             let (pos, dir) = ring_point(rect, t);
@@ -170,7 +174,6 @@ fn keep_population(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::city::layout::{CityLayout, on_road};
 
     #[test]
     fn the_ring_is_a_closed_loop() {
@@ -189,22 +192,28 @@ mod tests {
     }
 
     #[test]
-    fn new_walkers_are_tried_on_every_sidewalk_near_the_player_and_only_there() {
+    fn new_walkers_are_tried_on_every_sidewalk_near_the_player_and_only_on_land() {
+        let island = crate::city::test_island();
+        let plan = &island.plan;
         let mut rng = Rng::new(9);
-        for center in [Vec2::new(800.0, 800.0), Vec2::new(10.0, 10.0), Vec2::new(1580.0, 900.0), Vec2::new(700.0, -60.0)] {
+        let shore = plan.quay_edges(crate::city::layout::Dir::North)[0];
+        for center in [island.city.garage_drop, island.contacts.marta, shore, plan.islet.world().center()] {
             let mut tried = std::collections::HashSet::new();
             for _ in 0..3000 {
-                let block = spawn_block(&mut rng, center);
-                assert!(block.cmpge(IVec2::ZERO).all() && block.cmplt(IVec2::splat(GRID)).all(), "{block} off the grid");
-                tried.insert(block);
+                if let Some(block) = spawn_block(plan, &mut rng, center) {
+                    assert!(plan.is_land(block), "{block} is water");
+                    tried.insert(block);
+                }
             }
-            // Every block with a stretch of sidewalk within the spawn radius is tried.
-            for bx in 0..GRID {
-                for by in 0..GRID {
-                    let rect = ring(IVec2::new(bx, by));
+            // Every land block with a stretch of sidewalk within the spawn radius is tried.
+            let here = (center / BLOCK).floor().as_ivec2();
+            for by in here.y - 4..=here.y + 4 {
+                for bx in here.x - 4..=here.x + 4 {
+                    let block = IVec2::new(bx, by);
+                    let rect = ring(block);
                     let near = (0..200).any(|i| ring_point(rect, i as f32 * 4.0).0.distance(center) <= SPAWN_RADIUS);
-                    if near {
-                        assert!(tried.contains(&IVec2::new(bx, by)), "{center}: block {bx},{by} never tried");
+                    if near && plan.is_land(block) {
+                        assert!(tried.contains(&block), "{center}: block {block} never tried");
                     }
                 }
             }
@@ -213,16 +222,16 @@ mod tests {
     }
 
     #[test]
-    fn walkers_stay_on_sidewalks() {
-        let city = CityLayout::generate(42);
-        for bx in 0..GRID {
-            for by in 0..GRID {
-                let rect = ring(IVec2::new(bx, by));
-                for i in 0..64 {
-                    let (p, _) = ring_point(rect, i as f32 * 20.0);
-                    assert!(!on_road(p), "{p} on a road");
-                    assert!(city.buildings.iter().all(|b| !b.rect.contains(p)), "{p} inside a building");
-                }
+    fn walkers_stay_on_the_sidewalks_of_the_land() {
+        let island = crate::city::test_island();
+        let plan = &island.plan;
+        for block in plan.land_blocks() {
+            let rect = ring(block);
+            for i in 0..64 {
+                let (p, _) = ring_point(rect, i as f32 * 20.0);
+                assert!(!plan.on_road(p), "{p} on a road");
+                assert!(!plan.is_water(p) && plan.is_land(crate::city::layout::block_of(p)), "{p} off the land");
+                assert!(island.city.buildings.iter().all(|b| !b.rect.contains(p)), "{p} inside a building");
             }
         }
     }

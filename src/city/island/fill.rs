@@ -6,7 +6,7 @@
 
 use bevy::math::{IVec2, Rect, Vec2};
 
-use super::{IslandPlan, Quarter, RoadKind, SHORE};
+use super::{IslandPlan, RoadKind, SHORE};
 use crate::city::layout::{
     self, BLOCK, CacheSpot, CityLayout, Dir, District, LANE, LampSpot, Landmark, LandmarkKind, PARKED, ParkingSpot, PropKind, PropSpot, ROAD_HALF, SIDEWALK,
     SignalSpot,
@@ -51,7 +51,7 @@ impl Sites {
     fn choose(plan: &IslandPlan) -> Self {
         let mainland: Vec<IVec2> = plan.land_blocks().filter(|&b| !plan.islet.contains(b)).collect();
         let centroid = |blocks: &[IVec2]| blocks.iter().map(|b| b.as_vec2() + 0.5).sum::<Vec2>() / blocks.len().max(1) as f32;
-        let of = |d: District| mainland.iter().copied().filter(|&b| plan.quarter(b) == Some(Quarter::City(d))).collect::<Vec<_>>();
+        let of = |d: District| mainland.iter().copied().filter(|&b| plan.quarter(b) == Some(d)).collect::<Vec<_>>();
         let centre = centroid(&mainland);
         let inland = |b: IVec2| (-1..=1).all(|dy| (-1..=1).all(|dx| plan.is_land(b + IVec2::new(dx, dy))));
         let pick = |blocks: &[IVec2], near: Vec2, ok: &dyn Fn(IVec2) -> bool| {
@@ -108,7 +108,7 @@ impl IslandLayout {
         for b in plan.land_blocks().collect::<Vec<_>>() {
             let lot = Rect::new(b.x as f32 * BLOCK + inset, b.y as f32 * BLOCK + inset, (b.x + 1) as f32 * BLOCK - inset, (b.y + 1) as f32 * BLOCK - inset);
             let quarter = plan.quarter(b).unwrap();
-            let (district, rules) = (quarter.art(), quarter.rules());
+            let (district, rules) = (quarter, quarter.rules());
             if b == sites.garage {
                 garage_rect = layout::garage_lot(lot, district, &mut rng, &mut buildings);
             } else if let Some(kind) = sites.landmark(b) {
@@ -225,14 +225,6 @@ fn bollards(plan: &IslandPlan, cranes: &[Rect], rng: &mut Rng) -> Vec<PropSpot> 
         .collect()
 }
 
-/// What stands mid-block on a quarter's sidewalks: Saltgarden is all fig trees (palms for now).
-fn street_prop(quarter: Quarter) -> (PropKind, f32) {
-    match quarter {
-        Quarter::City(d) => layout::street_prop(d),
-        Quarter::Saltgarden => (PropKind::Palm, 0.8),
-    }
-}
-
 /// As in today's city: street props on each land block's south and east
 /// sidewalks, a piece of street furniture near a corner of its north one.
 fn street_props(plan: &IslandPlan, rng: &mut Rng) -> Vec<PropSpot> {
@@ -240,7 +232,7 @@ fn street_props(plan: &IslandPlan, rng: &mut Rng) -> Vec<PropSpot> {
     for b in plan.land_blocks() {
         let quarter = plan.quarter(b).unwrap();
         let (x, y) = (b.x as f32 * BLOCK, b.y as f32 * BLOCK);
-        let (kind, chance) = street_prop(quarter);
+        let (kind, chance) = layout::street_prop(quarter);
         for t in [0.3, 0.75] {
             for pos in [Vec2::new(x + t * BLOCK, y + CURB), Vec2::new(x + BLOCK - CURB, y + t * BLOCK)] {
                 if rng.chance(chance) {
@@ -250,7 +242,7 @@ fn street_props(plan: &IslandPlan, rng: &mut Rng) -> Vec<PropSpot> {
         }
         let t = if rng.chance(0.5) { 0.2 } else { 0.8 };
         let corner = x + t * BLOCK;
-        let kind = *rng.pick(layout::corner_props(quarter.art()));
+        let kind = *rng.pick(layout::corner_props(quarter));
         if rng.chance(0.7) {
             props.push(PropSpot { kind, pos: Vec2::new(corner, y + BLOCK - CURB), seed: rng.next_u64() });
         }
