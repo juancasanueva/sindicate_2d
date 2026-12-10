@@ -714,6 +714,19 @@ mod tests {
     }
 
     #[test]
+    fn a_needed_chunk_is_never_dropped() {
+        let grid = ChunkGrid::over(&GroundGrid::new());
+        let all = grid.within(Rect::from_corners(grid.origin, grid.origin + grid.count.as_vec2() * CHUNK));
+        for (cx, cy) in [(3.0, 2.0), (10.5, 6.5), (0.2, 0.2), (grid.count.x as f32 - 0.5, grid.count.y as f32 - 0.5)] {
+            for size in [Vec2::new(1280.0, 720.0), Vec2::new(640.0, 1010.0)] {
+                let view = Rect::from_center_size(grid.origin + Vec2::new(cx, cy) * CHUNK, size);
+                let p = plan(&grid, view, all.clone());
+                assert!(p.needed.iter().all(|id| !p.dropped.contains(id)), "{cx},{cy} {size}");
+            }
+        }
+    }
+
+    #[test]
     fn every_static_thing_belongs_to_exactly_one_chunk() {
         let data = data();
         let mut seen: HashMap<(Kind, usize), usize> = HashMap::new();
