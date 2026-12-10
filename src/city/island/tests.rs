@@ -604,3 +604,73 @@ fn the_plan_picture_is_a_png_of_the_whole_map() {
 }
 
 
+/// Walks `from` towards `target(p)` in steps of 4 (a car or a person
+/// following the brain), for at most `steps`; returns where it got to and
+/// panics with `what` if a point stands in the water.
+fn walk(plan: &IslandPlan, what: &str, from: Vec2, steps: usize, target: impl Fn(Vec2) -> Vec2) -> Vec2 {
+    let mut p = from;
+    for _ in 0..steps {
+        p += (target(p) - p).clamp_length_max(4.0);
+        assert!(!plan.is_water(p), "{what}: in the water at {p}");
+    }
+    p
+}
+
+/// How close a cruiser must get to its goal to start searching (`crime::ARRIVED`).
+const ARRIVED: f32 = 40.0;
+
+#[test]
+fn police_reach_an_off_road_goal_in_a_block() {
+    // From the edge of a crossing to a spot inside a land block: the target
+    // must not flip between the goal and the corner for ever.
+    let plan = &island().plan;
+    let goal = Vec2::new(1537.1967, 2901.306);
+    let end = walk(plan, "police", Vec2::new(1441.121, 2968.7498), 2000, |p| crate::vehicle::ai::police_target(plan, p, goal));
+    assert!(end.distance(goal) < ARRIVED, "stalled at {end}");
+}
+
+#[test]
+fn police_and_people_on_foot_reach_random_goals_anywhere_on_land() {
+    use crate::util::rng::Rng;
+    use crate::vehicle::ai::{foot_target, police_target};
+    let plan = &island().plan;
+    let mut rng = Rng::new(0x5EED);
+    let size = plan.world_size();
+    let land: Vec<IVec2> = plan.land_blocks().collect();
+    let random_point = |rng: &mut Rng| Vec2::new(rng.range_f32(0.0, size.x), rng.range_f32(0.0, size.y));
+    let road_point = |rng: &mut Rng| loop {
+        let p = random_point(rng);
+        if plan.on_road(p) && !plan.is_water(p) && !plan.on_rail(p) {
+            return p;
+        }
+    };
+    let quay_point = |rng: &mut Rng| loop {
+        let p = random_point(rng);
+        if plan.on_quay(p) {
+            return p;
+        }
+    };
+    let block_point = |rng: &mut Rng| {
+        let b = *rng.pick(&land);
+        (b.as_vec2() + Vec2::new(rng.range_f32(0.2, 0.8), rng.range_f32(0.2, 0.8))) * BLOCK
+    };
+    let mut checked = 0;
+    for i in 0..80 {
+        let from = road_point(&mut rng);
+        let goal = match i % 3 {
+            0 => road_point(&mut rng),
+            1 => quay_point(&mut rng),
+            _ => block_point(&mut rng),
+        };
+        // Bounded: the road distance there, three times over, with room to spare.
+        let steps = ((from - goal).abs().element_sum() * 3.0 / 4.0) as usize + 400;
+        // A cruiser stays on the roads: a goal on a quay is reached at the road by it.
+        let reach = plan.ashore(goal);
+        let end = walk(plan, &format!("police {from} -> {goal}"), from, steps, |p| police_target(plan, p, goal));
+        assert!(end.distance(reach) < ARRIVED, "police {from} -> {goal} (reach {reach}): stalled at {end}");
+        let end = walk(plan, &format!("on foot {from} -> {goal}"), from, steps, |p| foot_target(plan, p, goal));
+        assert!(end.distance(goal) < ARRIVED, "on foot {from} -> {goal}: stalled at {end}");
+        checked += 1;
+    }
+    assert_eq!(checked, 80);
+}

@@ -116,14 +116,19 @@ impl IslandPlan {
 
     /// The nodes a route may start or end at for a point: the crossing it
     /// stands in, the two ends of the segment it is on, or the corners of its
-    /// block that have roads (the nearest road node if none does).
+    /// block that have roads and a dry straight line to it (the nearest road
+    /// node if none does).
     fn ends(&self, p: Vec2) -> Vec<IVec2> {
         match self.place(p) {
             Place::Crossing(n) => vec![n],
             Place::Segment(a, b) => vec![a, b],
             Place::Off => {
                 let b = block_of(p);
-                let corners: Vec<IVec2> = [IVec2::ZERO, IVec2::X, IVec2::Y, IVec2::ONE].map(|o| b + o).into_iter().filter(|&n| self.node_index(n).is_some() && self.degree(n) > 0).collect();
+                let corners: Vec<IVec2> = [IVec2::ZERO, IVec2::X, IVec2::Y, IVec2::ONE]
+                    .map(|o| b + o)
+                    .into_iter()
+                    .filter(|&n| self.node_index(n).is_some() && self.degree(n) > 0 && self.dry_line(p, Self::node_pos(n)))
+                    .collect();
                 if corners.is_empty() { vec![self.nearest_node(p)] } else { corners }
             }
         }
@@ -190,34 +195,56 @@ impl IslandPlan {
         out
     }
 
-    /// `route_step` with the road distances to `goal` already worked out.
-    fn step_with(&self, cost: &[f32], pos: Vec2, goal: Vec2) -> Vec2 {
+    /// True if `goal` can be reached in a straight line from `pos`: the two
+    /// stand on the same piece of road, a crossing and a road leaving it, or
+    /// the road round the block the off-road one is in (or in that block), and
+    /// the line stays out of the water.
+    fn reaches_straight(&self, pos: Vec2, goal: Vec2) -> bool {
+        let corners = |p: Vec2| {
+            let b = block_of(p);
+            [b, b + IVec2::X, b + IVec2::Y, b + IVec2::ONE]
+        };
+        // The nodes a place lies at or between, or the corners of its block.
+        let nodes = |place: Place, p: Vec2| match place {
+            Place::Crossing(n) => vec![n],
+            Place::Segment(a, b) => vec![a, b],
+            Place::Off => corners(p).to_vec(),
+        };
         let (here, there) = (self.place(pos), self.place(goal));
-        let direct = match (here, there) {
-            (Place::Segment(..), _) | (Place::Crossing(_), _) if here == there => true,
-            (Place::Crossing(n), t) => t.touches(n),
+        let touch = match (here, there) {
+            (Place::Off, Place::Off) => block_of(pos) == block_of(goal),
+            (Place::Off, t) => nodes(t, goal).iter().all(|n| corners(pos).contains(n)),
+            (h, Place::Off) => nodes(h, pos).iter().all(|n| corners(goal).contains(n)),
+            (Place::Crossing(n), t) => here == there || t.touches(n),
             (h, Place::Crossing(n)) => h.touches(n),
-            _ => false,
+            _ => here == there,
         };
-        if direct {
-            return goal;
-        }
+        touch && self.dry_line(pos, goal)
+    }
+
+    /// `route_step` with the road distances to `goal` already worked out.
+    ///
+    /// Every way on is scored the same way, from `pos`: the straight line to
+    /// the node it heads for plus the road distance from there (or the straight
+    /// line to `goal` when that is a way on). Heading for the best one makes
+    /// that score smaller with every step and the next place keeps that way
+    /// on, so the score only ever falls: the route always gets there, it never
+    /// flips between two targets at the edge of a crossing.
+    fn step_with(&self, cost: &[f32], pos: Vec2, goal: Vec2) -> Vec2 {
+        let here = self.place(pos);
         let at = |n: IVec2| self.node_index(n).map_or(f32::INFINITY, |i| cost[i]);
-        let best = match here {
-            Place::Crossing(n) => Dir::ALL
-                .iter()
-                .filter(|&&d| self.road(n, d).is_some())
-                .map(|&d| n + d.vec().as_ivec2())
-                .map(|m| (BLOCK + at(m), m))
-                // Staying: the goal is off the roads by this crossing.
-                .chain([(at(n), n)])
-                .min_by(|a, b| a.0.total_cmp(&b.0)),
-            _ => self.ends(pos).into_iter().map(|n| (pos.distance(Self::node_pos(n)) + at(n), n)).min_by(|a, b| a.0.total_cmp(&b.0)),
+        let via = |n: IVec2| (pos.distance(Self::node_pos(n)) + at(n), Some(n));
+        let options: Vec<(f32, Option<IVec2>)> = match here {
+            Place::Crossing(n) => Dir::ALL.iter().filter(|&&d| self.road(n, d).is_some()).map(|&d| via(n + d.vec().as_ivec2())).chain([via(n)]).collect(),
+            _ => self.ends(pos).into_iter().map(via).collect(),
         };
+        // Straight to the goal first, so it wins a tie.
+        let straight = self.reaches_straight(pos, goal).then(|| (pos.distance(goal), None));
+        let best = straight.into_iter().chain(options).min_by(|a, b| a.0.total_cmp(&b.0));
         match best {
-            Some((c, n)) if c.is_finite() => {
-                if here == Place::Crossing(n) { goal } else { Self::node_pos(n) }
-            }
+            // Standing on the node the goal is off the roads by, with no
+            // straight way there (far out in the water): head for it.
+            Some((c, Some(n))) if c.is_finite() && pos != Self::node_pos(n) => Self::node_pos(n),
             _ => goal,
         }
     }

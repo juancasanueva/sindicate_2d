@@ -981,21 +981,25 @@ struct EscapePlan {
     turns: usize,
     seen: bool,
     debt: i32,
+    /// The parking spot of the car to steal, the patrol's spot and the way it faces.
+    target: Option<(Vec2, Vec2, crate::city::layout::Dir)>,
 }
 
 /// The parked car the escape demo steals and where the patrol stands: a
 /// spot 140 down the nearest road, in sight of the player beside the car
-/// (12 south of it), facing away.
-fn escape_setup(
+/// (12 south of it), facing away. `parked` are the candidates (a key, where
+/// the car stands and its heading): the layout's parking spots, wherever
+/// their cars are streamed in or not.
+fn escape_setup<K>(
     plan: &crate::city::island::IslandPlan,
     walls: &crate::city::walls::WallIndex,
     drop: Vec2,
-    parked: impl Iterator<Item = (Entity, Vec2, f32)>,
+    parked: impl Iterator<Item = (K, Vec2, f32)>,
     taken: impl Fn(Vec2) -> bool,
-) -> Option<(Entity, Vec2, Vec2, crate::city::layout::Dir)> {
+) -> Option<(K, Vec2, Vec2, crate::city::layout::Dir)> {
     use crate::city::island::RoadKind;
     use crate::city::layout::{Dir, lane_point, nearest_line};
-    let mut cars: Vec<(Entity, Vec2, f32)> = parked.filter(|(_, p, _)| (450.0..1100.0).contains(&p.distance(drop))).collect();
+    let mut cars: Vec<(K, Vec2, f32)> = parked.filter(|(_, p, _)| (450.0..1100.0).contains(&p.distance(drop))).collect();
     cars.sort_by(|a, b| a.1.distance(drop).total_cmp(&b.1.distance(drop)));
     // On a street, with streets all round (no shore road, no water near).
     let inside = |p: Vec2| plan.road_at(p) == Some(RoadKind::Street) && plan.signalled(plan.nearest_node(p));
@@ -1032,7 +1036,7 @@ fn demo_escape(
     (city, walls): (Res<crate::city::City>, Res<crate::city::Walls>),
     (heat, last): (Res<crate::crime::Heat>, Res<crate::crime::LastSeen>),
     (mut dialogue, story): (ResMut<crate::story::Dialogue>, Res<crate::story::Story>),
-    capture: Option<Res<Capture>>,
+    (capture, mut offenses): (Option<Res<Capture>>, MessageReader<crate::crime::Offense>),
     mut exit: MessageWriter<AppExit>,
     player: Single<(&Player, &mut WorldPos)>,
     cars: Query<(Entity, &Car, Has<crate::vehicle::TrafficDriver>, Has<crate::vehicle::PoliceDriver>), Without<Player>>,
@@ -1049,6 +1053,9 @@ fn demo_escape(
         dialogue.advance();
     }
     let in_step = now - plan.since;
+    for offense in offenses.read() {
+        info!("escape demo t={now:.1}: offense +{:.2} at {:.0} (heat {:.2})", offense.0, pos.0, heat.level);
+    }
     let patrol = plan.patrol.and_then(|e| cars.get(e).ok()).map(|(_, c, ..)| c.state.pos);
     let car = player.driving.and_then(|e| cars.get(e).ok()).map(|(_, c, ..)| c.state);
     let next = |plan: &mut EscapePlan, step: u32| {
@@ -1066,16 +1073,32 @@ fn demo_escape(
             }
         }
         1 if story.job() == Some(Job::AnyCar) => {
-            let parked = cars
-                .iter()
-                .filter(|(_, c, traffic, police)| !traffic && !police && c.kind == crate::vehicle::CarKind::Civilian && c.health >= 90.0)
-                .map(|(e, c, ..)| (e, c.state.pos, c.state.heading));
+            // Parked cars are only kept around the camera: pick the spot from
+            // the layout, then go and stand by it until its car is there.
+            let parked = city.0.parking.iter().map(|s| ((), s.pos, s.heading));
             let taken = |p: Vec2| cars.iter().any(|(_, c, ..)| c.state.pos.distance(p) < 24.0);
-            let Some((_, at, spot, dir)) = escape_setup(city.plan(), &walls.0, city.0.garage_drop, parked, taken) else {
-                info!("escape demo: no parked car with a patrol spot in sight");
+            let Some(((), at, spot, dir)) = escape_setup(city.plan(), &walls.0, city.0.garage_drop, parked, taken) else {
+                error!("escape demo: no parking spot with a patrol spot in sight on the island");
                 next(&mut plan, 99);
                 return;
             };
+            plan.target = Some((at, spot, dir));
+            pos.0 = at + Vec2::new(0.0, -12.0);
+            next(&mut plan, 10);
+        }
+        10 => {
+            let Some((at, spot, dir)) = plan.target else { return };
+            let parked = cars.iter().any(|(_, c, traffic, police)| {
+                !traffic && !police && c.kind == crate::vehicle::CarKind::Civilian && c.health >= 90.0 && c.state.pos.distance(at) < 3.0
+            });
+            let taken = cars.iter().any(|(_, c, ..)| c.state.pos.distance(spot) < 24.0);
+            if !parked || taken || in_step < 0.5 {
+                if in_step > 6.0 {
+                    error!("escape demo: the parked car at {at:.0} never turned up (or its patrol spot {spot:.0} stayed taken)");
+                    next(&mut plan, 99);
+                }
+                return;
+            }
             let cruiser = crate::crime::spawn_cruiser(&mut commands, &mut images, &art, &beam, &glow, spot, dir.vec().to_angle());
             commands.entity(cruiser).insert(crate::vehicle::PoliceDriver);
             plan.patrol = Some(cruiser);
@@ -1114,7 +1137,7 @@ fn demo_escape(
             plan.corner = corner;
             plan.zig = [across, away];
             drive.goal = Some(corner);
-            drive.cruise = 200.0;
+            drive.cruise = 250.0;
             info!("escape demo: driving off, first corner {corner:.0}");
             next(&mut plan, 4);
         }
@@ -1156,8 +1179,10 @@ fn demo_escape(
             };
             let drop = city.0.garage_drop;
             let far = car.pos.distance(drop);
-            if heat.level > 0.0 {
-                // Something brought the heat back on the way: wait it out.
+            // Called-off cruisers drive away and are gone past 320: touching one brings the heat back.
+            let police_near = cars.iter().any(|(_, c, _, police)| police && c.state.pos.distance(car.pos) < 360.0);
+            if heat.level > 0.0 || police_near {
+                // Something brought the heat back on the way, or the police are still about: wait it out.
                 drive.goal = Some(car.pos);
                 drive.cruise = 0.0;
             } else {
@@ -1193,22 +1218,84 @@ fn demo_escape(
             })
             .collect();
         info!(
-            "escape demo t={now:.0}: heat {:.2} ({} star), player {:.0}, seen {}, last known {:?}, cruisers {cruisers:?}",
+            "escape demo t={now:.0}: heat {:.2} ({} star), player {:.0}, seen {}, last known {:?}, cruisers {cruisers:?}, car {:?}",
             heat.level,
             heat.stars(),
             pos.0,
             last.now,
-            last.pos.map(|p| p.round())
+            last.pos.map(|p| p.round()),
+            player.driving.and_then(|e| cars.get(e).ok()).map(|(_, c, ..)| (c.state.vel.length().round(), c.state.heading, c.input))
         );
     }
 }
 
-/// Drives the player's car to the escape demo's goal along the roads.
-fn escape_autopilot(drive: Res<EscapeDrive>, city: Res<crate::city::City>, player: Single<&Player>, mut cars: Query<&mut Car>) {
+/// Drives the player's car to the escape demo's goal along the roads, in the
+/// right-hand lane, slowing for cars ahead like traffic does: a crash would
+/// add heat the demo never asked for.
+fn escape_autopilot(
+    drive: Res<EscapeDrive>,
+    (city, clock): (Res<crate::city::City>, Res<crate::city::SignalClock>),
+    player: Single<&Player>,
+    mut cars: Query<(Entity, &mut Car)>,
+) {
+    use crate::city::layout::{BLOCK, LANE, Light, ROAD_HALF, signal_light};
     let (Some(goal), Some(entity)) = (drive.goal, player.driving) else { return };
-    let Ok(mut car) = cars.get_mut(entity) else { return };
-    let target = crate::vehicle::ai::police_target(city.plan(), car.state.pos, goal);
-    car.input = crate::vehicle::ai::seek(&car.state, target, drive.cruise);
+    let others: Vec<(Vec2, Vec2, bool)> = cars.iter().filter(|(e, _)| *e != entity).map(|(_, c)| (c.state.pos, c.state.vel, c.kind == crate::vehicle::CarKind::Police)).collect();
+    let Ok((_, mut car)) = cars.get_mut(entity) else { return };
+    let pos = car.state.pos;
+    let mut target = crate::vehicle::ai::police_target(city.plan(), pos, goal);
+    let way = (target - pos).normalize_or_zero();
+    if target != goal {
+        // Keep right, off the oncoming lane.
+        target -= way.perp() * LANE;
+    }
+    let fwd = car.state.forward();
+    let mut cruise = drive.cruise;
+    let mut dodge = 0.0;
+    // Further ahead the faster it goes.
+    let look = 60.0 + car.state.forward_speed().max(0.0) * 0.5;
+    let chased = others.iter().any(|(at, _, police)| *police && at.distance(pos) < 250.0);
+    for &(at, vel, _) in &others {
+        let rel = at - pos;
+        let (ahead, side) = (rel.dot(fwd), rel.dot(fwd.perp()));
+        if ahead <= 0.0 || ahead >= look || side.abs() >= 12.0 {
+            continue;
+        }
+        if vel.length() < 5.0 {
+            // Standing (parked, waiting at a light): round it on the far side,
+            // slower than a crash that draws heat.
+            cruise = cruise.min(50.0);
+            dodge = -side.signum() * 14.0;
+        } else {
+            // Moving: follow it.
+            cruise = cruise.min(((ahead - 30.0) * 2.0).max(0.0) + vel.dot(fwd).max(0.0));
+        }
+    }
+    let mut input = crate::vehicle::ai::seek(&car.state, target + fwd.perp() * dodge, cruise);
+    // Stops at a red light ahead, like traffic, so nothing crosses its way at
+    // speed; with a cruiser close behind it runs the light.
+    let node = (target / BLOCK).round().as_ivec2();
+    let to_node = crate::city::island::IslandPlan::node_pos(node) - pos;
+    let vertical = to_node.y.abs() > to_node.x.abs();
+    let to_line = to_node.abs().max_element() - (ROAD_HALF + 3.0);
+    let light = signal_light(vertical, clock.0);
+    let commit = if light == Light::Yellow { 30.0 } else { 0.0 };
+    if !chased && city.plan().signalled(node) && light != Light::Green && to_line > commit && to_line < 160.0 {
+        input.throttle = input.throttle.min(crate::vehicle::ai::brake_for(&car.state, to_line));
+    }
+    // Gives way to a car driving into the crossing across its path about
+    // when it would get there itself.
+    let crossing = crate::city::island::IslandPlan::node_pos(node);
+    let mine = to_node.length() / car.state.forward_speed().max(20.0);
+    let across = others.iter().any(|&(at, vel, _)| {
+        let speed = vel.length();
+        let theirs = at.distance(crossing) / speed.max(1.0);
+        speed > 20.0 && at.distance(crossing) < 100.0 && vel.dot(crossing - at) > 0.0 && (vel / speed).dot(fwd).abs() < 0.5 && (theirs - mine).abs() < 0.7
+    });
+    if across && to_line > 0.0 && to_line < 140.0 {
+        input.throttle = input.throttle.min(crate::vehicle::ai::brake_for(&car.state, to_line));
+    }
+    car.input = input;
 }
 
 /// Gets in a car, sets five stars, drives east along a road until a
@@ -1314,6 +1401,12 @@ struct BoomPlan {
     logged: f32,
     highest: f32,
     fired: f32,
+    /// When the current step began.
+    since: f32,
+    /// Parking spots with open ground west of them and a spot for the crowd,
+    /// nearest first, and how many of them were tried.
+    candidates: Vec<(Vec2, Vec2)>,
+    tried: usize,
 }
 
 /// Arms the player with rockets and grenades, fires a rocket at a parked
@@ -1352,47 +1445,77 @@ fn demo_boom(
             arsenal.cycle();
         }
     };
+    let in_step = now - plan.since;
+    // No building may hide a point from the camera (only the streamed-in ones can).
+    let seen = |p: Vec2| {
+        let body = crate::projection::to_screen(p) + Vec2::Y * 14.0;
+        buildings.iter().all(|b| crate::city::in_front_of(b.rect, p) || !b.screen_rect.contains(body))
+    };
+    let dry_and_clear = |p: Vec2| !city.plan().is_water(p) && crate::player::clear_of(&walls.0, p, 12.0);
     match plan.step {
         0 if now > 0.5 => {
             arsenal.add(Weapon::Rocket, 4);
             arsenal.add(Weapon::Grenade, 6);
-            // A parked car with open ground 90 west of it for the player,
-            // and an open spot 70 from the player, clear of cars, for the crowd.
-            // No building may hide any of it from the camera.
-            let seen = |p: Vec2| {
-                let body = crate::projection::to_screen(p) + Vec2::Y * 14.0;
-                buildings.iter().all(|b| crate::city::in_front_of(b.rect, p) || !b.screen_rect.contains(body))
-            };
-            let open = |p: Vec2| seen(p) && !city.plan().is_water(p) && crate::player::clear_of(&walls.0, p, 12.0);
-            let Some(car) = cars
+            // A parking spot with open ground 90 west of it for the player,
+            // and an open spot 70 from the player, clear of the other
+            // spots, for the crowd: from the layout, as parked cars are only
+            // kept around the camera.
+            let spots = &city.0.parking;
+            let mut candidates: Vec<(Vec2, Vec2)> = spots
                 .iter()
-                .map(|c| c.state.pos)
-                .filter(|&c| seen(c) && (0..=9).all(|i| open(c - Vec2::new(10.0 * i as f32, 0.0))))
+                .map(|s| s.pos)
+                .filter(|&c| (0..=9).all(|i| dry_and_clear(c - Vec2::new(10.0 * i as f32, 0.0))))
                 .filter_map(|c| {
                     let from = c - Vec2::new(90.0, 0.0);
                     // Off the road, where traffic won't run them over first.
                     let crowd = (0..24)
                         .map(|i| from + Vec2::from_angle(0.8 + i as f32 * 0.2) * if i % 2 == 0 { 70.0 } else { 90.0 })
-                        .find(|&p| open(p) && !city.plan().on_road(p) && cars.iter().all(|o| o.state.pos.distance(p) > 24.0))?;
+                        .find(|&p| dry_and_clear(p) && !city.plan().on_road(p) && spots.iter().all(|o| o.pos.distance(p) > 24.0))?;
                     Some((c, crowd))
                 })
-                .min_by(|a, b| a.0.distance(pos.0).total_cmp(&b.0.distance(pos.0)))
-            else {
+                .collect();
+            candidates.sort_by(|a, b| a.0.distance(pos.0).total_cmp(&b.0.distance(pos.0)));
+            let Some(&(car, _)) = candidates.first() else {
+                error!("boom demo: no parking spot on the island with open ground west of it and room for a crowd");
+                plan.step = 99;
                 return;
             };
-            let (car, crowd) = car;
-            plan.car = car;
+            info!("boom demo: {} parking spots fit; trying the nearest", candidates.len());
+            plan.candidates = candidates;
+            plan.tried = 0;
             pos.0 = car - Vec2::new(90.0, 0.0);
-            plan.crowd = crowd;
-            select(&mut arsenal, Weapon::Rocket);
-            info!("boom demo: player at {:.0}, parked car at {car:.0}, {:?}", pos.0, arsenal.current());
-            plan.step = 1;
+            plan.since = now;
+            plan.step = 10;
         }
-        1 if now > 1.0 => {
+        // Standing by the spot: once the chunks and its car are in, check
+        // nothing hides the car, the ground and the crowd; else the next spot.
+        10 if in_step > 1.5 => {
+            let (car, crowd) = plan.candidates[plan.tried];
+            let parked = cars.iter().any(|c| c.state.pos.distance(car) < 3.0);
+            let visible = seen(car) && (0..=9).all(|i| seen(car - Vec2::new(10.0 * i as f32, 0.0))) && seen(crowd);
+            if parked && visible && cars.iter().all(|o| o.state.pos.distance(crowd) > 24.0) {
+                plan.car = car;
+                plan.crowd = crowd;
+                select(&mut arsenal, Weapon::Rocket);
+                info!("boom demo: player at {:.0}, parked car at {car:.0}, {:?}", pos.0, arsenal.current());
+                plan.since = now;
+                plan.step = 1;
+                return;
+            }
+            plan.tried += 1;
+            if plan.tried >= plan.candidates.len().min(40) {
+                error!("boom demo: tried {} parking spots, none with its car in sight and the ground open", plan.tried);
+                plan.step = 99;
+                return;
+            }
+            pos.0 = plan.candidates[plan.tried].0 - Vec2::new(90.0, 0.0);
+            plan.since = now;
+        }
+        1 if in_step > 0.5 => {
             shots.write(crate::combat::ShootAt(plan.car));
             plan.step = 2;
         }
-        2 if now > 2.4 => {
+        2 if in_step > 1.9 => {
             // Six bystanders standing in a loose group.
             for i in 0..6 {
                 let at = plan.crowd + Vec2::from_angle(i as f32 * 1.05) * if i == 0 { 0.0 } else { 9.0 };
@@ -1407,14 +1530,14 @@ fn demo_boom(
             info!("boom demo: six bystanders around {:.0}", plan.crowd);
             plan.step = 3;
         }
-        3 if now > 3.0 => {
+        3 if in_step > 2.5 => {
             select(&mut arsenal, Weapon::Grenade);
             shots.write(crate::combat::ShootAt(plan.crowd));
             info!("boom demo: {:?} in hand, throwing at the group", arsenal.current());
             plan.step = 4;
         }
         // Five stars bring the helicopter; a rocket brings it down.
-        4 if now > 6.0 => {
+        4 if in_step > 5.5 => {
             heat.level = crate::crime::MAX_HEAT;
             select(&mut arsenal, Weapon::Rocket);
             // Cars may get in the way: keep firing (and reloading) until it goes down.
