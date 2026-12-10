@@ -10,7 +10,7 @@ use crate::art::models::{self, Look, PERSON_POSES, SWIM_FRAME, palette};
 use crate::util::rng::Rng;
 use crate::city::layout::{EDGE, QUAY_EDGE, city_size, crane_rects, is_water};
 use crate::city::{City, FootWalls};
-use crate::crime::Offense;
+use crate::crime::{LastSeen, Offense, Theft, theft_heat};
 use crate::game::{GameRng, GameSet, dt};
 use crate::hud::Toast;
 use crate::street::Panic;
@@ -282,6 +282,7 @@ fn enter_or_exit(
     walls: Res<FootWalls>,
     mut rng: ResMut<GameRng>,
     mut toast: ResMut<Toast>,
+    last: Res<LastSeen>,
     mut offenses: MessageWriter<Offense>,
     mut panic: MessageWriter<Panic>,
     mut talk: MessageWriter<TalkTo>,
@@ -339,11 +340,11 @@ fn enter_or_exit(
     car_commands.insert(PlayerDriven);
     if police {
         car_commands.remove::<(PoliceDriver, Deployed)>();
-        offenses.write(Offense(2.0));
+        offenses.write(Offense(theft_heat(Theft::Cruiser, last.now)));
         toast.show("You stole a police cruiser!");
     } else if traffic {
         car_commands.remove::<TrafficDriver>();
-        offenses.write(Offense(1.0));
+        offenses.write(Offense(theft_heat(Theft::Carjack, last.now)));
         toast.show("Carjacked!");
         panic.write(Panic { pos: state.pos, radius: 90.0 });
         let away = state.forward().perp();
@@ -354,7 +355,11 @@ fn enter_or_exit(
             Fleeing { vel: away * 70.0, ttl: 6.0 },
         ));
     } else {
-        offenses.write(Offense(0.4));
+        // A parked car: only a crime if the police saw it go.
+        let heat = theft_heat(Theft::Parked, last.now);
+        if heat > 0.0 {
+            offenses.write(Offense(heat));
+        }
     }
     player.driving = Some(entity);
     *visibility = Visibility::Hidden;
@@ -487,6 +492,7 @@ mod tests {
         world.insert_resource(FootWalls(crate::city::layout::foot_walls(&crate::city::layout::CityLayout::generate(crate::city::CITY_SEED))));
         world.insert_resource(GameRng(Rng::new(1)));
         world.init_resource::<Toast>();
+        world.init_resource::<LastSeen>();
         world.init_resource::<Messages<Offense>>();
         world.init_resource::<Messages<Panic>>();
         world.init_resource::<Messages<TalkTo>>();
@@ -497,6 +503,38 @@ mod tests {
         }
         let player = world.spawn((Player { driving: Some(car) }, WorldPos(at), Visibility::Hidden)).id();
         (world, player, car)
+    }
+
+    /// The heat written when the player, on foot next to a car of `kind`
+    /// (driven by the police if `police`), presses E while the police do or
+    /// don't see them. Also checks they got in.
+    fn heat_for_taking(kind: CarKind, police: bool, seen: bool) -> Vec<f32> {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::vehicle::physics::{CarSpec, CarState};
+        let at = Vec2::new(3.0 * crate::city::layout::BLOCK - 10.0, 0.0);
+        let (mut world, player, old) = in_car_pressing_e(at, false);
+        world.despawn(old);
+        world.insert_resource(crate::crime::LastSeen { pos: None, now: seen });
+        world.entity_mut(player).insert(Player { driving: None });
+        let spec = if police { CarSpec::POLICE } else { CarSpec::CIVILIAN };
+        let car = Car { state: CarState::new(at + Vec2::new(0.0, 12.0), 0.0), spec, input: CarInput::default(), health: 100.0, kind };
+        let car = world.spawn(car).id();
+        if police {
+            world.entity_mut(car).insert(PoliceDriver);
+        }
+        world.run_system_once(enter_or_exit).unwrap();
+        assert_eq!(world.entity(player).get::<Player>().unwrap().driving, Some(car), "got in");
+        assert!(world.entity(car).contains::<PlayerDriven>());
+        world.resource::<Messages<Offense>>().iter_current_update_messages().map(|o| o.0).collect()
+    }
+
+    #[test]
+    fn a_parked_car_taken_unseen_draws_no_heat() {
+        assert_eq!(heat_for_taking(CarKind::Civilian, false, false), Vec::<f32>::new(), "nobody saw it");
+        assert_eq!(heat_for_taking(CarKind::Civilian, false, true), vec![0.4], "a cop saw it");
+        // Taking a police car is never quiet.
+        assert_eq!(heat_for_taking(CarKind::Police, true, false), vec![2.0]);
+        assert_eq!(heat_for_taking(CarKind::Police, false, false), vec![2.0], "a parked cruiser too");
     }
 
     #[test]

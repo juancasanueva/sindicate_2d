@@ -197,6 +197,51 @@ fn grid_route(pos: Vec2, goal: Vec2) -> Vec2 {
     }
 }
 
+/// A point on the roads near `around` for a cruiser searching there: on one
+/// of the two roads through the nearest intersection, up to most of a block
+/// either way, inside the city.
+pub fn search_spot(around: Vec2, rng: &mut Rng) -> Vec2 {
+    let edge = GRID as f32 * BLOCK;
+    let corner = Vec2::new(nearest_line(around.x) as f32 * BLOCK, nearest_line(around.y) as f32 * BLOCK);
+    let along = rng.range_f32(-0.9, 0.9) * BLOCK;
+    let spot = if rng.chance(0.5) { corner + Vec2::new(along, 0.0) } else { corner + Vec2::new(0.0, along) };
+    spot.clamp(Vec2::ZERO, Vec2::splat(edge))
+}
+
+/// Seconds of pushing without moving before a car backs off.
+const STUCK_AFTER: f32 = 1.0;
+/// Seconds it reverses for.
+const BACK_OFF: f32 = 0.8;
+
+/// Gets a car that drives into a wall or a post and stays there unstuck: after
+/// `STUCK_AFTER` seconds of throttle without moving it reverses for
+/// `BACK_OFF` seconds, steering the other way, then drives on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Unstick {
+    stuck: f32,
+    reverse: f32,
+}
+
+impl Unstick {
+    /// The input to use instead of `input` for a car at `speed`.
+    pub fn drive(&mut self, input: CarInput, speed: f32, dt: f32) -> CarInput {
+        if self.reverse > 0.0 {
+            self.reverse -= dt;
+            return CarInput { throttle: -1.0, steer: -input.steer.signum(), handbrake: false };
+        }
+        if input.throttle > 0.5 && speed < 5.0 {
+            self.stuck += dt;
+            if self.stuck > STUCK_AFTER {
+                self.stuck = 0.0;
+                self.reverse = BACK_OFF;
+            }
+        } else {
+            self.stuck = 0.0;
+        }
+        input
+    }
+}
+
 /// Police closer than this to the player's car stop routing and close in.
 pub const ENGAGE: f32 = 150.0;
 /// Slower than this, the player's car gets boxed in instead of rammed.
@@ -381,6 +426,51 @@ mod tests {
         assert!(on_quay(foot_target(Vec2::new(620.0, -20.0), swimmer)), "on the quay by the swimmer");
         // Cars still stop at the road.
         assert_eq!(police_target(Vec2::new(620.0, -10.0), on_the_quay), Vec2::new(600.0, -ROAD_HALF / 2.0));
+    }
+
+    #[test]
+    fn a_car_pushing_against_a_wall_backs_off_then_drives_on() {
+        let dt = 1.0 / 30.0;
+        let ahead = CarInput { throttle: 1.0, steer: 0.4, handbrake: false };
+        let mut unstick = Unstick::default();
+        // Moving: left alone.
+        for _ in 0..90 {
+            assert_eq!(unstick.drive(ahead, 120.0, dt), ahead);
+        }
+        // Pushing without moving: left alone for a second, then it reverses, steering the other way.
+        let inputs: Vec<CarInput> = (0..90).map(|_| unstick.drive(ahead, 1.0, dt)).collect();
+        assert!(inputs[..28].iter().all(|i| *i == ahead), "waits a second");
+        let back = inputs.iter().position(|i| i.throttle < 0.0).expect("backs off");
+        assert!((29..=32).contains(&back), "after {back} frames");
+        assert!(inputs[back].steer < 0.0, "other way");
+        let reversing = inputs[back..].iter().take_while(|i| i.throttle < 0.0).count();
+        assert!((22..=26).contains(&reversing), "for {reversing} frames");
+        assert_eq!(inputs[back + reversing], ahead, "then drives on");
+        // Braking to a stop on purpose is not being stuck.
+        let mut stopping = Unstick::default();
+        let brake = CarInput { throttle: 0.0, steer: 0.0, handbrake: false };
+        assert!((0..90).all(|_| stopping.drive(brake, 0.0, dt) == brake));
+    }
+
+    #[test]
+    fn searching_cruisers_wander_the_roads_around_the_spot() {
+        let mut rng = Rng::new(3);
+        let corner = GRID as f32 * BLOCK;
+        for around in [Vec2::new(2.5 * BLOCK, 3.0 * BLOCK + 8.0), Vec2::new(4.0 * BLOCK - 20.0, 5.0 * BLOCK), Vec2::ZERO, Vec2::splat(corner)] {
+            let spots: Vec<Vec2> = (0..40).map(|_| search_spot(around, &mut rng)).collect();
+            for spot in &spots {
+                assert!(on_road(*spot), "{spot} off the road");
+                assert!(spot.distance(around) <= 1.75 * BLOCK, "{spot} too far from {around}");
+                assert!((0.0..=corner).contains(&spot.x) && (0.0..=corner).contains(&spot.y), "{spot} outside the city");
+            }
+            let mut apart: Vec<Vec2> = Vec::new();
+            for spot in spots {
+                if apart.iter().all(|a| a.distance(spot) > 30.0) {
+                    apart.push(spot);
+                }
+            }
+            assert!(apart.len() >= 6, "only {} places around {around}", apart.len());
+        }
     }
 
     #[test]

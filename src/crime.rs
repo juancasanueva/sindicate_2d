@@ -8,18 +8,35 @@ use crate::game::{GameRng, GameSet, dt};
 use crate::heli::Searchlight;
 use crate::hud::Toast;
 use crate::projection::z;
-use crate::combat::police::{ARMED_HEAT, Deployed};
+use crate::city::Walls;
+use crate::combat::police::{ARMED_HEAT, Deployed, Officer, Rival};
+use crate::combat::ray;
 use crate::jobs::Wallet;
 use crate::player::{ForceExit, Player};
 use crate::stacking::render::{DynamicStack, WorldPos};
-use crate::vehicle::ai::{ENGAGE, police_goal, police_target, seek};
+use crate::vehicle::ai::{ENGAGE, Unstick, police_goal, police_target, search_spot, seek};
 use crate::vehicle::{BeamImage, Car, CarArt, CarImpact, CarKind, PlayerDriven, PoliceDriver, spawn_car};
 
 pub const MAX_HEAT: f32 = 5.0;
 /// Seconds without an offense, out of police sight, before heat cools.
 const COOL_DELAY: f32 = 5.0;
 const COOL_RATE: f32 = 0.3;
-const SIGHT: f32 = 200.0;
+/// At this heat (two stars) and under, cooling starts sooner and runs faster.
+const LOW_HEAT: f32 = 2.0;
+const LOW_COOL_DELAY: f32 = 3.0;
+const LOW_COOL_RATE: f32 = 0.5;
+/// Walls thinner than this (lamp posts, signals, bins) hide nobody.
+const HIDES: f32 = 8.0;
+/// A cruiser this close to the spot it drives to has got there.
+const ARRIVED: f32 = 40.0;
+/// Cruise speed while searching the roads around the last known position.
+const SEARCH_CRUISE: f32 = 150.0;
+/// How far new cruisers turn up from the last known position, and how close
+/// to the player they may.
+const DISPATCH_RING: std::ops::Range<f32> = 320.0..480.0;
+const DISPATCH_CLEAR: f32 = 250.0;
+/// How far the police see.
+pub const SIGHT: f32 = 200.0;
 const BUST_TIME: f32 = 1.5;
 /// Above this heat (four stars) the police block the road ahead.
 pub const ROADBLOCK_HEAT: f32 = 3.0;
@@ -41,6 +58,7 @@ impl Plugin for CrimePlugin {
             .init_resource::<SirenGlowImage>()
             .init_resource::<DispatchTimer>()
             .init_resource::<RoadblockTimer>()
+            .init_resource::<LastSeen>()
             .add_message::<Offense>()
             .add_message::<Busted>()
             .add_systems(Update, police_drive.in_set(GameSet::Ai))
@@ -72,10 +90,96 @@ impl Heat {
             self.calm = 0.0;
         }
         self.calm += dt;
-        if self.calm > COOL_DELAY {
-            self.level = (self.level - COOL_RATE * dt).max(0.0);
+        let (delay, rate) = if self.level <= LOW_HEAT { (LOW_COOL_DELAY, LOW_COOL_RATE) } else { (COOL_DELAY, COOL_RATE) };
+        if self.calm > delay {
+            self.level = (self.level - rate * dt).max(0.0);
         }
     }
+}
+
+/// Where the police think the player is.
+#[derive(Resource, Default, Debug)]
+pub struct LastSeen {
+    /// Where the police last saw the player, or the latest crime scene;
+    /// `None` once the heat is gone.
+    pub pos: Option<Vec2>,
+    /// The police saw the player on the last update.
+    pub now: bool,
+}
+
+/// The kind of car the player takes, for the heat it draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theft {
+    /// A parked car nobody is in.
+    Parked,
+    /// A car with a driver, pulled out of it.
+    Carjack,
+    /// A police cruiser.
+    Cruiser,
+}
+
+/// Heat for taking a car, `seen` or not by the police. A parked car nobody
+/// watched go is reported by no one; a robbed driver or a cruiser always is.
+pub fn theft_heat(theft: Theft, seen: bool) -> f32 {
+    match theft {
+        Theft::Parked if seen => 0.4,
+        Theft::Parked => 0.0,
+        Theft::Carjack => 1.0,
+        Theft::Cruiser => 2.0,
+    }
+}
+
+/// True if police at `eye` see the player at `player`: within `SIGHT`, and
+/// no building (a wall at least `HIDES` across) on the straight line between.
+pub fn sees(eye: Vec2, player: Vec2, walls: &[Rect]) -> bool {
+    let to = player - eye;
+    let distance = to.length();
+    if distance >= SIGHT {
+        return false;
+    }
+    let Some(dir) = to.try_normalize() else { return true };
+    walls
+        .iter()
+        .filter(|w| w.width().min(w.height()) >= HIDES)
+        .all(|w| ray::ray_rect(eye, dir, *w).is_none_or(|t| t >= distance))
+}
+
+/// Where a cruiser that isn't closing in drives: the player while it `sees`
+/// them; otherwise the spot it is `search`ing around the last known position,
+/// or that position itself (the player's own, if nothing is known).
+pub fn chase_goal(sees: bool, player: Vec2, last: Option<Vec2>, search: Option<Vec2>) -> Vec2 {
+    if sees {
+        return player;
+    }
+    search.or(last).unwrap_or(player)
+}
+
+/// A lane point for a new cruiser: `DISPATCH_RING` from `around` (the last
+/// known position) and no closer than `DISPATCH_CLEAR` to the `player`.
+pub fn dispatch_spot(rng: &mut crate::util::rng::Rng, around: Vec2, player: Vec2) -> Option<Vec2> {
+    for _ in 0..20 {
+        let dir = *rng.pick(&Dir::ALL);
+        let road = rng.range_i32(0, GRID);
+        let along = rng.range_i32(0, GRID - 1) as f32 * BLOCK + rng.range_f32(ROAD_HALF + 20.0, BLOCK - ROAD_HALF - 20.0);
+        let pos = lane_point(dir, road, along);
+        if DISPATCH_RING.contains(&pos.distance(around)) && pos.distance(player) >= DISPATCH_CLEAR {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+/// Backs a cruiser out of a wall or post it drove into.
+#[derive(Component, Default)]
+struct Wedged(Unstick);
+
+/// A cruiser searching the roads around a last known position.
+#[derive(Component)]
+struct Searching {
+    /// The last known position it searches around.
+    around: Vec2,
+    /// The road spot it is driving to.
+    spot: Vec2,
 }
 
 /// Something the police care about; the value is heat added.
@@ -100,8 +204,9 @@ struct RoadblockTimer(f32);
 #[derive(Component)]
 pub struct Roadblock;
 
+/// The flashing pool of light around a police car's siren.
 #[derive(Resource)]
-struct SirenGlowImage(Handle<Image>);
+pub struct SirenGlowImage(Handle<Image>);
 
 impl FromWorld for SirenGlowImage {
     fn from_world(world: &mut World) -> Self {
@@ -135,36 +240,74 @@ fn crash_offenses(
     }
 }
 
+/// Police officers on foot (not gang members).
+type PoliceOnFoot = (With<Officer>, Without<Rival>, Without<Player>);
+
+/// Adds the heat of new offenses, cools it while the player is out of sight,
+/// and keeps `LastSeen`: where the police saw the player (cruisers and
+/// officers in sight past the buildings, the helicopter's searchlight), or
+/// the scene of a new offense.
+#[allow(clippy::too_many_arguments)]
 fn apply_heat(
     time: Res<Time>,
     mut heat: ResMut<Heat>,
+    mut last: ResMut<LastSeen>,
+    walls: Res<Walls>,
     mut offenses: MessageReader<Offense>,
     player: Single<&WorldPos, With<Player>>,
     police: Query<&WorldPos, With<PoliceDriver>>,
+    officers: Query<&WorldPos, PoliceOnFoot>,
     lights: Query<(&WorldPos, &Searchlight)>,
 ) {
+    let mut crime = false;
     for offense in offenses.read() {
         heat.level = (heat.level + offense.0).min(MAX_HEAT);
         heat.calm = 0.0;
+        crime = true;
     }
-    let seen = police.iter().any(|p| p.0.distance(player.0) < SIGHT)
+    let seen = police.iter().chain(&officers).any(|p| sees(p.0, player.0, &walls.0))
         || lights.iter().any(|(spot, light)| light.lights(spot.0, player.0));
     heat.tick(dt(&time), seen);
+    last.now = seen;
+    if heat.level <= 0.0 {
+        last.pos = None;
+    } else if seen || crime || last.pos.is_none() {
+        // Heat set without an offense (a job's alarm) starts from where the player is.
+        last.pos = Some(player.0);
+    }
 }
 
+/// A driving cruiser and its search and unstick state.
+type Patrol<'a> = (Entity, &'a mut Car, Option<&'a Searching>, Option<&'a mut Wedged>);
+
+/// Cruisers that see the player chase them (closing in to ram or box in);
+/// the rest drive to where the player was last seen and search the roads
+/// around it.
+#[allow(clippy::too_many_arguments)]
 fn police_drive(
+    mut commands: Commands,
+    time: Res<Time>,
     player: Single<(&Player, &WorldPos)>,
     player_cars: Query<&Car, Without<PoliceDriver>>,
-    mut police: Query<(Entity, &mut Car), With<PoliceDriver>>,
+    mut police: Query<Patrol, With<PoliceDriver>>,
     heat: Res<Heat>,
+    last: Res<LastSeen>,
+    walls: Res<Walls>,
+    mut rng: ResMut<GameRng>,
 ) {
     let (driver, player) = player.into_inner();
     let target = driver.driving.and_then(|e| player_cars.get(e).ok()).map(|c| c.state);
+    let sight = |p: Vec2| sees(p, player.0, &walls.0);
     // Rank the cars closing in by distance: the nearest takes the front.
-    let mut closing: Vec<(Entity, f32)> =
-        police.iter().map(|(e, c)| (e, c.state.pos.distance(player.0))).filter(|(_, d)| *d < ENGAGE).collect();
+    let mut closing: Vec<(Entity, f32)> = police
+        .iter()
+        .filter(|(_, c, ..)| sight(c.state.pos))
+        .map(|(e, c, ..)| (e, c.state.pos.distance(player.0)))
+        .filter(|(_, d)| *d < ENGAGE)
+        .collect();
     closing.sort_by(|a, b| a.1.total_cmp(&b.1));
-    for (entity, mut car) in &mut police {
+    let known = last.pos.unwrap_or(player.0);
+    for (entity, mut car, search, wedged) in &mut police {
         if heat.level <= 0.0 {
             // Called off: cruise away from the player.
             let away = car.state.pos + (car.state.pos - player.0).normalize_or_zero() * 200.0;
@@ -176,8 +319,25 @@ fn police_drive(
             car.input = seek(&car.state, goal, cruise);
             continue;
         }
-        let goal = police_target(car.state.pos, player.0);
-        car.input = seek(&car.state, goal, 230.0);
+        let spotted = sight(car.state.pos);
+        // A search around an older position is over.
+        let spot = search.filter(|s| !spotted && s.around == known).map(|s| s.spot);
+        let goal = chase_goal(spotted, player.0, Some(known), spot);
+        if !spotted && car.state.pos.distance(goal) < ARRIVED {
+            // Got there and nobody in sight: try the roads around it.
+            commands.entity(entity).insert(Searching { around: known, spot: search_spot(known, &mut rng.0) });
+        } else if search.is_some() && spot.is_none() {
+            commands.entity(entity).remove::<Searching>();
+        }
+        let cruise = if spot.is_some() { SEARCH_CRUISE } else { 230.0 };
+        let input = seek(&car.state, police_target(car.state.pos, goal), cruise);
+        car.input = match wedged {
+            Some(mut wedged) => wedged.0.drive(input, car.state.vel.length(), dt(&time)),
+            None => {
+                commands.entity(entity).insert(Wedged::default());
+                input
+            }
+        };
     }
 }
 
@@ -192,6 +352,7 @@ fn dispatch_police(
     beam: Res<BeamImage>,
     glow: Res<SirenGlowImage>,
     mut rng: ResMut<GameRng>,
+    last: Res<LastSeen>,
     player: Single<&WorldPos, With<Player>>,
     police: Query<(Entity, &WorldPos), With<PoliceDriver>>,
     deployed: Query<(), With<Deployed>>,
@@ -213,25 +374,18 @@ fn dispatch_police(
     if count >= wanted || timer.0 > 0.0 {
         return;
     }
-    for _ in 0..20 {
-        let rng = &mut rng.0;
-        let dir = *rng.pick(&Dir::ALL);
-        let road = rng.range_i32(0, GRID);
-        let along = rng.range_i32(0, GRID - 1) as f32 * BLOCK + rng.range_f32(ROAD_HALF + 20.0, BLOCK - ROAD_HALF - 20.0);
-        let pos = lane_point(dir, road, along);
-        if !(320.0..480.0).contains(&pos.distance(player)) {
-            continue;
-        }
-        let heading = (player - pos).to_angle();
+    // From around where the player was last seen, heading there.
+    let around = last.pos.unwrap_or(player);
+    if let Some(pos) = dispatch_spot(&mut rng.0, around, player) {
+        let heading = (around - pos).to_angle();
         let car = spawn_cruiser(&mut commands, &mut images, &art, &beam, &glow, pos, heading);
         commands.entity(car).insert(PoliceDriver);
         timer.0 = 1.5;
-        break;
     }
 }
 
 /// A police car with its siren glow; the caller says who (if anyone) drives it.
-fn spawn_cruiser(
+pub fn spawn_cruiser(
     commands: &mut Commands,
     images: &mut Assets<Image>,
     art: &CarArt,
@@ -416,6 +570,154 @@ mod tests {
         }
         assert_eq!(lit.level, 4.5, "seen the whole time");
         assert!(hidden.level < 4.5, "out of sight it cools after the delay");
+    }
+
+    /// Ticks `heat` out of sight for `secs` seconds at 30 fps.
+    fn hide(heat: &mut Heat, secs: f32) {
+        for _ in 0..(secs * 30.0).round() as usize {
+            heat.tick(1.0 / 30.0, false);
+        }
+    }
+
+    #[test]
+    fn low_heat_cools_sooner_and_faster() {
+        // Two stars and under: cooling starts after 3 s out of sight, 0.5 a second.
+        let mut low = Heat { level: 2.0, calm: 0.0 };
+        hide(&mut low, 2.8);
+        assert_eq!(low.level, 2.0, "still waiting");
+        hide(&mut low, 1.2);
+        assert!((low.level - 1.5).abs() < 0.05, "0.5 a second after 3 s: {}", low.level);
+        // One star from a seen theft is gone in under 4 s out of sight.
+        let mut theft = Heat { level: 0.4, calm: 0.0 };
+        hide(&mut theft, 4.0);
+        assert_eq!(theft.level, 0.0);
+        // Three stars and up stay as before: 5 s, then 0.3 a second.
+        let mut high = Heat { level: 3.5, calm: 0.0 };
+        hide(&mut high, 4.8);
+        assert_eq!(high.level, 3.5, "still waiting");
+        hide(&mut high, 1.2);
+        assert!((high.level - 3.5 + 0.3).abs() < 0.03, "0.3 a second after 5 s: {}", high.level);
+        // Being seen starts the wait over at any heat.
+        let mut seen = Heat { level: 1.0, calm: 0.0 };
+        hide(&mut seen, 2.8);
+        seen.tick(1.0 / 30.0, true);
+        hide(&mut seen, 2.8);
+        assert_eq!(seen.level, 1.0);
+    }
+
+    #[test]
+    fn police_see_only_what_is_in_sight() {
+        let building = Rect::new(90.0, -50.0, 110.0, 50.0);
+        assert!(!sees(Vec2::ZERO, Vec2::new(150.0, 0.0), &[building]), "a building in the way");
+        assert!(sees(Vec2::ZERO, Vec2::new(150.0, 120.0), &[building]), "past its corner");
+        assert!(sees(Vec2::ZERO, Vec2::new(0.0, SIGHT - 1.0), &[]));
+        assert!(!sees(Vec2::ZERO, Vec2::new(0.0, SIGHT + 1.0), &[]), "too far");
+        // Lamp posts, signals and bins hide nobody.
+        let post = Rect::from_center_half_size(Vec2::new(50.0, 0.0), Vec2::splat(2.5));
+        assert!(sees(Vec2::ZERO, Vec2::new(150.0, 0.0), &[post]));
+    }
+
+    #[test]
+    fn only_a_seen_parked_car_theft_draws_heat() {
+        assert_eq!(theft_heat(Theft::Parked, false), 0.0, "nobody saw it");
+        assert_eq!(theft_heat(Theft::Parked, true), 0.4);
+        assert_eq!(theft_heat(Theft::Carjack, false), 1.0, "the driver calls it in");
+        assert_eq!(theft_heat(Theft::Carjack, true), 1.0);
+        assert_eq!(theft_heat(Theft::Cruiser, false), 2.0);
+        assert_eq!(theft_heat(Theft::Cruiser, true), 2.0);
+    }
+
+    #[test]
+    fn new_cruisers_come_from_around_the_last_known_position() {
+        use crate::city::layout::on_road;
+        let mut rng = crate::util::rng::Rng::new(5);
+        // Far from where the player is now.
+        let last = Vec2::new(2.0 * BLOCK, 2.0 * BLOCK);
+        let player = Vec2::new(6.0 * BLOCK, 6.0 * BLOCK);
+        // Seen right beside where the player stands now.
+        let near = (Vec2::new(4.0 * BLOCK, 4.0 * BLOCK), Vec2::new(4.0 * BLOCK + 90.0, 4.0 * BLOCK));
+        for (last, player) in [(last, player), near] {
+            let spots: Vec<Vec2> = (0..60).filter_map(|_| dispatch_spot(&mut rng, last, player)).collect();
+            assert!(spots.len() > 20, "only {} spots", spots.len());
+            for spot in spots {
+                assert!((320.0..480.0).contains(&spot.distance(last)), "{spot} is {} from the last known spot", spot.distance(last));
+                assert!(spot.distance(player) >= 250.0, "{spot} on top of the player");
+                assert!(on_road(spot));
+            }
+        }
+    }
+
+    /// A world with the player at `player`, a cruiser at `cruiser` heading
+    /// east, `walls`, `heat` and what the police last knew.
+    fn chase_world(player: Vec2, cruiser: Vec2, walls: Vec<Rect>, heat: f32, last: LastSeen) -> (World, Entity, Entity) {
+        use crate::vehicle::physics::{CarInput, CarSpec, CarState};
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<Messages<Offense>>();
+        world.insert_resource(Heat { level: heat, calm: 0.0 });
+        world.insert_resource(last);
+        world.insert_resource(crate::city::Walls(walls));
+        world.insert_resource(GameRng(crate::util::rng::Rng::new(1)));
+        let player = world.spawn((Player { driving: None }, WorldPos(player))).id();
+        let car = Car { state: CarState::new(cruiser, 0.0), spec: CarSpec::POLICE, input: CarInput::default(), health: 100.0, kind: CarKind::Police };
+        let cruiser = world.spawn((car, WorldPos(cruiser), PoliceDriver)).id();
+        (world, player, cruiser)
+    }
+
+    #[test]
+    fn unseen_cruisers_head_for_the_last_known_position() {
+        use bevy::ecs::system::RunSystemOnce;
+        let at = Vec2::splat(2.0 * BLOCK);
+        // The player is down the road ahead, behind a building; last seen up the cross road.
+        let player = at + Vec2::new(150.0, 0.0);
+        let last = at + Vec2::new(0.0, 150.0);
+        let building = Rect::new(at.x + 60.0, at.y - 40.0, at.x + 90.0, at.y + 40.0);
+        let input = |walls: Vec<Rect>| {
+            let (mut world, ..) = chase_world(player, at, walls, 1.0, LastSeen { pos: Some(last), now: false });
+            world.run_system_once(police_drive).unwrap();
+            let mut cars = world.query::<&Car>();
+            cars.single(&world).unwrap().input
+        };
+        let state = crate::vehicle::physics::CarState::new(at, 0.0);
+        let to = |goal: Vec2| seek(&state, police_target(at, goal), 230.0);
+        assert_ne!(to(last), to(player), "the two goals steer apart");
+        assert_eq!(input(vec![building]), to(last), "out of sight: where they were last seen");
+        assert_eq!(input(vec![]), to(player), "in sight: the player");
+    }
+
+    #[test]
+    fn seeing_the_player_or_a_crime_updates_the_last_known_position() {
+        use bevy::ecs::system::RunSystemOnce;
+        let at = Vec2::splat(2.0 * BLOCK);
+        let player = at + Vec2::new(150.0, 0.0);
+        let old = at - Vec2::new(300.0, 0.0);
+        let building = Rect::new(at.x + 60.0, at.y - 40.0, at.x + 90.0, at.y + 40.0);
+        let known = |world: &World| (world.resource::<LastSeen>().pos, world.resource::<LastSeen>().now);
+
+        // Behind a building: the police keep what they knew.
+        let (mut world, player_entity, _) = chase_world(player, at, vec![building], 1.0, LastSeen { pos: Some(old), now: false });
+        world.run_system_once(apply_heat).unwrap();
+        assert_eq!(known(&world), (Some(old), false), "hidden");
+
+        // In plain sight: they know where the player is.
+        world.resource_mut::<crate::city::Walls>().0.clear();
+        world.run_system_once(apply_heat).unwrap();
+        assert_eq!(known(&world), (Some(player), true), "seen");
+
+        // Out of sight, a new crime gives the police the scene.
+        let scene = at + Vec2::new(600.0, 600.0);
+        world.get_mut::<WorldPos>(player_entity).unwrap().0 = scene;
+        world.run_system_once(apply_heat).unwrap();
+        assert_eq!(known(&world), (Some(player), false), "gone: still the old spot");
+        world.write_message(Offense(0.25));
+        world.run_system_once(apply_heat).unwrap();
+        assert_eq!(known(&world), (Some(scene), false), "the crime scene");
+
+        // With the heat gone the police forget.
+        world.resource_mut::<Messages<Offense>>().clear();
+        world.resource_mut::<Heat>().level = 0.0;
+        world.run_system_once(apply_heat).unwrap();
+        assert_eq!(known(&world).0, None);
     }
 
     fn assert_good_spot(pos: Vec2, vel: Vec2) -> (Vec2, Dir) {

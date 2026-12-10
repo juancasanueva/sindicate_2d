@@ -27,6 +27,10 @@
 //!   `SINDICATE_SPOT=glasshill|kettle|lantern|docks|cranes|mast|hall|tower|cut` stays at one, for captures.
 //! - `SINDICATE_DEMO=map` raises the heat (so police are out), then presses M to open the full-screen map (logged).
 //! - `SINDICATE_DEMO=cheats` types each cheat code in turn and logs what it did.
+//! - `SINDICATE_DEMO=escape` takes Vera's first job, steals a parked car in sight of a patrol
+//!   cruiser (one star), drives round corners out of its sight, waits for the heat to cool and
+//!   delivers the car to Vera (logged: heat, the cruiser heading for the last known spot, paid).
+//!   No heat is set by hand; the car is driven, not moved.
 
 use bevy::camera::RenderTarget;
 use bevy::prelude::*;
@@ -97,6 +101,12 @@ impl Plugin for DebugPlugin {
         }
         if std::env::var("SINDICATE_DEMO").as_deref() == Ok("cheats") {
             app.add_systems(Update, demo_cheats.before(GameSet::Input));
+        }
+        if std::env::var("SINDICATE_DEMO").as_deref() == Ok("escape") {
+            app.init_resource::<EscapeDrive>()
+                .add_systems(Update, demo_escape.before(GameSet::Input))
+                // After the player's keys set the car's input, before it moves.
+                .add_systems(Update, escape_autopilot.after(GameSet::Ai).before(GameSet::Physics));
         }
     }
 }
@@ -877,6 +887,246 @@ fn demo_box_in(
     keys.release(KeyCode::KeyE);
     // Wanted, but too few stars for the officers to get out and shoot.
     heat.level = heat.level.max(1.5);
+}
+
+/// Where the escape demo's autopilot drives the player's car, and how fast.
+#[derive(Resource, Default)]
+struct EscapeDrive {
+    goal: Option<Vec2>,
+    cruise: f32,
+}
+
+/// The escape demo's plan and what it has seen.
+#[derive(Default)]
+struct EscapePlan {
+    step: u32,
+    since: f32,
+    logged: f32,
+    patrol: Option<Entity>,
+    /// The corner the car is driving to, and the two directions it zig-zags in.
+    corner: Vec2,
+    zig: [Vec2; 2],
+    turns: usize,
+    seen: bool,
+    debt: i32,
+}
+
+/// The parked car the escape demo steals and where the patrol stands: a
+/// spot 140 down the nearest road, in sight of the player beside the car
+/// (12 south of it), facing away.
+fn escape_setup(
+    walls: &[Rect],
+    drop: Vec2,
+    parked: impl Iterator<Item = (Entity, Vec2, f32)>,
+    taken: impl Fn(Vec2) -> bool,
+) -> Option<(Entity, Vec2, Vec2, crate::city::layout::Dir)> {
+    use crate::city::layout::{BLOCK, Dir, GRID, lane_point, nearest_line, on_road};
+    let mut cars: Vec<(Entity, Vec2, f32)> = parked.filter(|(_, p, _)| (450.0..1100.0).contains(&p.distance(drop))).collect();
+    cars.sort_by(|a, b| a.1.distance(drop).total_cmp(&b.1.distance(drop)));
+    let inside = |p: Vec2| (BLOCK..=(GRID - 1) as f32 * BLOCK).contains(&p.x) && (BLOCK..=(GRID - 1) as f32 * BLOCK).contains(&p.y);
+    for (entity, pos, heading) in cars {
+        let along_x = Vec2::from_angle(heading).x.abs() > 0.7;
+        let dirs = if along_x { [Dir::East, Dir::West] } else { [Dir::North, Dir::South] };
+        for dir in dirs {
+            let road = if along_x { nearest_line(pos.y) } else { nearest_line(pos.x) };
+            let along = if along_x { pos.x } else { pos.y } + 140.0 * (dir.vec().x + dir.vec().y);
+            let spot = lane_point(dir, road, along);
+            let beside = pos + Vec2::new(0.0, -12.0);
+            if on_road(spot) && inside(spot) && inside(pos) && !taken(spot) && crate::crime::sees(spot, beside, walls) {
+                return Some((entity, pos, spot, dir));
+            }
+        }
+    }
+    None
+}
+
+/// Takes Vera's first job, steals a parked car while a patrol cruiser down
+/// the road sees it (one star), then drives away round corners, out of its
+/// sight, until the heat is gone, and delivers the car to Vera. Nothing sets
+/// the heat or moves the car by hand: the autopilot drives it.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn demo_escape(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut plan: Local<EscapePlan>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut drive: ResMut<EscapeDrive>,
+    mut images: ResMut<Assets<Image>>,
+    (art, beam, glow): (Res<crate::vehicle::CarArt>, Res<crate::vehicle::BeamImage>, Res<crate::crime::SirenGlowImage>),
+    (city, walls): (Res<crate::city::City>, Res<crate::city::Walls>),
+    (heat, last): (Res<crate::crime::Heat>, Res<crate::crime::LastSeen>),
+    (mut dialogue, story): (ResMut<crate::story::Dialogue>, Res<crate::story::Story>),
+    capture: Option<Res<Capture>>,
+    mut exit: MessageWriter<AppExit>,
+    player: Single<(&Player, &mut WorldPos)>,
+    cars: Query<(Entity, &Car, Has<crate::vehicle::TrafficDriver>, Has<crate::vehicle::PoliceDriver>), Without<Player>>,
+    contacts: Query<(&crate::story::Contact, &WorldPos), Without<Player>>,
+) {
+    use crate::city::layout::{BLOCK, Dir, GRID, nearest_line};
+    use crate::story::{Contact, Job};
+    use crate::vehicle::ai::next_crossing;
+    let now = time.elapsed_secs();
+    let (player, mut pos) = player.into_inner();
+    keys.release(KeyCode::KeyE);
+    while dialogue.line().is_some() {
+        dialogue.advance();
+    }
+    let in_step = now - plan.since;
+    let patrol = plan.patrol.and_then(|e| cars.get(e).ok()).map(|(_, c, ..)| c.state.pos);
+    let car = player.driving.and_then(|e| cars.get(e).ok()).map(|(_, c, ..)| c.state);
+    let next = |plan: &mut EscapePlan, step: u32| {
+        plan.step = step;
+        plan.since = now;
+    };
+    match plan.step {
+        0 if now > 0.5 => {
+            if let Some((_, vera)) = contacts.iter().find(|(c, _)| **c == Contact::Vera) {
+                pos.0 = vera.0 + Vec2::new(-6.0, 4.0);
+                keys.press(KeyCode::KeyE);
+                plan.debt = story.debt;
+                info!("escape demo: E next to Vera, debt {}", story.debt);
+                next(&mut plan, 1);
+            }
+        }
+        1 if story.job() == Some(Job::AnyCar) => {
+            let parked = cars
+                .iter()
+                .filter(|(_, c, traffic, police)| !traffic && !police && c.kind == crate::vehicle::CarKind::Civilian && c.health >= 90.0)
+                .map(|(e, c, ..)| (e, c.state.pos, c.state.heading));
+            let taken = |p: Vec2| cars.iter().any(|(_, c, ..)| c.state.pos.distance(p) < 24.0);
+            let Some((_, at, spot, dir)) = escape_setup(&walls.0, city.0.garage_drop, parked, taken) else {
+                info!("escape demo: no parked car with a patrol spot in sight");
+                next(&mut plan, 99);
+                return;
+            };
+            let cruiser = crate::crime::spawn_cruiser(&mut commands, &mut images, &art, &beam, &glow, spot, dir.vec().to_angle());
+            commands.entity(cruiser).insert(crate::vehicle::PoliceDriver);
+            plan.patrol = Some(cruiser);
+            pos.0 = at + Vec2::new(0.0, -12.0);
+            info!(
+                "escape demo: job {:?}; parked car at {at:.0}, {:.0} from Vera's drop; patrol cruiser at {spot:.0}, {:.0} away down the road",
+                story.job(),
+                at.distance(city.0.garage_drop),
+                spot.distance(at)
+            );
+            next(&mut plan, 2);
+        }
+        2 if last.now => {
+            info!("escape demo: the patrol sees the player (heat {:.2}); E", heat.level);
+            keys.press(KeyCode::KeyE);
+            next(&mut plan, 3);
+        }
+        2 if in_step > 2.0 => {
+            info!("escape demo: the patrol never saw the player");
+            next(&mut plan, 99);
+        }
+        3 => {
+            let (Some(car), Some(patrol)) = (car, patrol) else { return };
+            info!("escape demo: stole the car in sight of the patrol: heat {:.2} ({} star)", heat.level, heat.stars());
+            // Away from the patrol along the road, then turn off it at each corner.
+            let to = car.pos - patrol;
+            let away = if to.x.abs() > to.y.abs() { Vec2::new(to.x.signum(), 0.0) } else { Vec2::new(0.0, to.y.signum()) };
+            let across = away.perp() * if (car.pos.dot(away.perp()) / BLOCK) > GRID as f32 / 2.0 { -1.0 } else { 1.0 };
+            let dir = Dir::ALL.into_iter().find(|d| d.vec() == away).unwrap_or(Dir::East);
+            let road = Vec2::new(nearest_line(car.pos.x) as f32, nearest_line(car.pos.y) as f32) * BLOCK;
+            let corner = if dir.is_vertical() {
+                Vec2::new(road.x, next_crossing(dir, car.pos.y) as f32 * BLOCK)
+            } else {
+                Vec2::new(next_crossing(dir, car.pos.x) as f32 * BLOCK, road.y)
+            };
+            plan.corner = corner;
+            plan.zig = [across, away];
+            drive.goal = Some(corner);
+            drive.cruise = 200.0;
+            info!("escape demo: driving off, first corner {corner:.0}");
+            next(&mut plan, 4);
+        }
+        4 => {
+            let Some(car) = car else { return };
+            if heat.level <= 0.0 {
+                info!("escape demo t={now:.1}: heat gone after {in_step:.1} s of driving; to Vera's drop {:.0}", city.0.garage_drop);
+                next(&mut plan, 5);
+                return;
+            }
+            if car.pos.distance(plan.corner) < 30.0 {
+                // Round the corner: alternate the two directions, staying inside the city.
+                let inside = |p: Vec2| (BLOCK..=(GRID - 1) as f32 * BLOCK).contains(&p.x) && (BLOCK..=(GRID - 1) as f32 * BLOCK).contains(&p.y);
+                let i = plan.turns % 2;
+                let mut dir = plan.zig[i];
+                if !inside(plan.corner + dir * BLOCK) {
+                    dir = -dir;
+                    plan.zig[i] = dir;
+                }
+                plan.corner += dir * BLOCK;
+                plan.turns += 1;
+                drive.goal = Some(plan.corner);
+                info!("escape demo t={now:.1}: turned at {:.0}, next corner {:.0}", car.pos, plan.corner);
+            }
+        }
+        5 => {
+            let Some(car) = car else {
+                if story.debt < plan.debt {
+                    info!("escape demo t={now:.1}: Vera paid ${}; debt {} -> {}, heat {:.2}", plan.debt - story.debt, plan.debt, story.debt, heat.level);
+                    drive.goal = None;
+                    next(&mut plan, 6);
+                }
+                return;
+            };
+            let drop = city.0.garage_drop;
+            let far = car.pos.distance(drop);
+            if heat.level > 0.0 {
+                // Something brought the heat back on the way: wait it out.
+                drive.goal = Some(car.pos);
+                drive.cruise = 0.0;
+            } else {
+                drive.goal = Some(drop);
+                drive.cruise = if far < 110.0 { ((far - 6.0) * 1.2).clamp(0.0, 200.0) } else { 200.0 };
+            }
+        }
+        6 if in_step > 1.5 && capture.is_none() => {
+            exit.write(AppExit::Success);
+        }
+        _ => {}
+    }
+    if plan.step >= 3 && plan.step <= 5 && plan.seen != last.now {
+        plan.seen = last.now;
+        match (last.now, last.pos, patrol) {
+            (false, Some(spot), Some(cruiser)) => info!(
+                "escape demo t={now:.1}: out of the patrol's sight at {:.0}; it heads for the last known spot {spot:.0} ({:.0} from it)",
+                pos.0,
+                cruiser.distance(spot)
+            ),
+            (true, ..) => info!("escape demo t={now:.1}: seen again at {:.0}", pos.0),
+            _ => {}
+        }
+    }
+    if plan.step >= 3 && plan.step <= 5 && now - plan.logged >= 1.0 {
+        plan.logged = now;
+        let cruisers: Vec<String> = cars
+            .iter()
+            .filter(|(.., police)| *police)
+            .map(|(_, c, ..)| {
+                let to_spot = last.pos.map_or(-1.0, |s| c.state.pos.distance(s));
+                format!("{:.0} at {:.0}/s ({:.0} from player, {to_spot:.0} from last known) {:?}", c.state.pos, c.state.vel.length(), c.state.pos.distance(pos.0), c.input)
+            })
+            .collect();
+        info!(
+            "escape demo t={now:.0}: heat {:.2} ({} star), player {:.0}, seen {}, last known {:?}, cruisers {cruisers:?}",
+            heat.level,
+            heat.stars(),
+            pos.0,
+            last.now,
+            last.pos.map(|p| p.round())
+        );
+    }
+}
+
+/// Drives the player's car to the escape demo's goal along the roads.
+fn escape_autopilot(drive: Res<EscapeDrive>, player: Single<&Player>, mut cars: Query<&mut Car>) {
+    let (Some(goal), Some(entity)) = (drive.goal, player.driving) else { return };
+    let Ok(mut car) = cars.get_mut(entity) else { return };
+    let target = crate::vehicle::ai::police_target(car.state.pos, goal);
+    car.input = crate::vehicle::ai::seek(&car.state, target, drive.cruise);
 }
 
 /// Gets in a car, sets five stars, drives east along a road until a
